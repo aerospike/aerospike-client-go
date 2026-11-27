@@ -79,6 +79,36 @@ var _ = gg.Describe("Seed validation against a scripted server", gg.Label("disco
 		gm.Expect(err.Error()).To(gm.ContainSubstring("FAKE000000000001"))
 	})
 
+	gg.It("reports ALTERNATE_ADDRESS_MISSING with the fix when the seed has no alternate address", func() {
+		policy := NewClientPolicy()
+		policy.UseServicesAlternate = true
+		cluster := newValidationCluster(policy)
+		server.setReply("service-clear-alt", "")
+
+		validator := &nodeValidator{}
+		err := validator.validateNode(cluster, server.host())
+
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Matches(types.ALTERNATE_ADDRESS_MISSING)).To(gm.BeTrue())
+		gm.Expect(err.Error()).To(gm.ContainSubstring("Node FAKE000000000001 (" + server.host().String() + ") has no alternate-access-address and UseServicesAlternate is true. Configure alternate-access-address on the server or set UseServicesAlternate to false"))
+	})
+
+	gg.It("fails client creation with ALTERNATE_ADDRESS_MISSING under the connect error and logs the seed failure", func() {
+		logs := captureWarnLogs()
+		policy := NewClientPolicy()
+		policy.UseServicesAlternate = true
+		policy.Timeout = 2 * time.Second
+		server.setReply("service-clear-alt", "")
+
+		client, err := NewClientWithPolicyAndHost(policy, server.host())
+
+		gm.Expect(client).To(gm.BeNil())
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Matches(types.INVALID_NODE_ERROR)).To(gm.BeTrue())
+		gm.Expect(err.Matches(types.ALTERNATE_ADDRESS_MISSING)).To(gm.BeTrue())
+		gm.Expect(logs.snapshot()).To(gm.ContainElement(gm.And(gm.HavePrefix("Seed "+server.host().String()+" failed: "), gm.ContainSubstring("has no alternate-access-address and UseServicesAlternate is true"))))
+	})
+
 	gg.It("keeps the seed itself when its advertised service address is a strict miss", func() {
 		translator, terr := NewPortMapAddressTranslator(map[string]string{"10.9.9.9:999": "unused.example.com:1"})
 		gm.Expect(terr).ToNot(gm.HaveOccurred())

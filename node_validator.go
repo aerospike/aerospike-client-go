@@ -377,7 +377,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 	}
 
 	if clientPolicy.UseServicesAlternate && infoMap[addressCommand] == "" {
-		return newError(types.INVALID_NODE_ERROR, fmt.Sprintf("Node %s (%s) has no alternate address while UseServicesAlternate is set", nodeName, alias.String()))
+		return newAlternateAddressMissing(nodeName, alias)
 	}
 
 	// check if the host is a load-balancer
@@ -486,4 +486,14 @@ func (ndv *nodeValidator) setFeatures(alias *Host) Error {
 	}
 
 	return nil
+}
+
+// newAlternateAddressMissing reports a node with no alternate access address
+// while UseServicesAlternate is set.
+func newAlternateAddressMissing(nodeName string, host *Host) Error {
+	node := nodeName
+	if host != nil {
+		node += " (" + host.String() + ")"
+	}
+	return newError(types.ALTERNATE_ADDRESS_MISSING, "Node "+node+" has no alternate-access-address and UseServicesAlternate is true. Configure alternate-access-address on the server or set UseServicesAlternate to false")
 }

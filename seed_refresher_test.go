@@ -188,6 +188,21 @@ func threadClientPolicy(provider SeedCandidateProvider, timeout time.Duration) *
 	return policy
 }
 
+// expectNoSeedsLeftClientFailure creates a client with no constructor seeds
+// and checks that it fails with SEED_DISCOVERY_FAILED after one refresh,
+// naming the merge policy and configured seed count, and closes the provider.
+func expectNoSeedsLeftClientFailure(policy *ClientPolicy, provider *scriptedSeedProvider) {
+	client, err := NewClientWithPolicyAndHost(policy)
+
+	gm.Expect(client).To(gm.BeNil())
+	gm.Expect(err).To(gm.HaveOccurred())
+	gm.Expect(err.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
+	gm.Expect(err.Error()).To(gm.ContainSubstring("Seed candidate provider *aerospike.scriptedSeedProvider returned no hosts and no seed host is left (merge_policy " +
+		policy.SeedMergePolicy.String() + ", configured seeds: 0)"))
+	gm.Expect(provider.calls.Load()).To(gm.Equal(int64(1)))
+	gm.Eventually(provider.closeCalls.Load, "1s", "10ms").Should(gm.Equal(int64(1)))
+}
+
 func newThreadRefresherFor(provider SeedCandidateProvider, seeds []*Host, timeout time.Duration) (*seedRefresher, *publishRecorder, error) {
 	recorder := &publishRecorder{}
 	refresher, err := newSeedRefresher(threadClientPolicy(provider, timeout), seeds, recorder.publish)
@@ -868,6 +883,33 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"seed-1.internal:3000", "seed-2.internal:3000"}))
 		})
 
+		gg.It("warns and starts from the configured seeds when the first refresh fails", func() {
+			logs := captureWarnLogs()
+			refresher, _ := newTendRefresherOn(&scriptedSeedProvider{results: [][]*Host{nil}, periodic: true, deadline: true}, SeedMergePolicyMerge, staticSeeds, 100*time.Millisecond)
+
+			merged, serr := refresher.start()
+
+			gm.Expect(serr).ToNot(gm.HaveOccurred())
+			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"seed-1.internal:3000", "seed-2.internal:3000"}))
+			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
+				"Seed candidate provider *aerospike.scriptedSeedProvider failed: scripted refresh failure",
+			}))
+		})
+
+		gg.It("warns and names the merge policy and configured seed count when the first refresh fails and no seed is left", func() {
+			logs := captureWarnLogs()
+			refresher, _ := newTendRefresherOn(&scriptedSeedProvider{results: [][]*Host{nil}, periodic: true, deadline: true}, SeedMergePolicyDiscoveryOnly, nil, 100*time.Millisecond)
+
+			_, serr := refresher.start()
+
+			gm.Expect(serr).To(gm.HaveOccurred())
+			gm.Expect(serr.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
+			gm.Expect(serr.Error()).To(gm.ContainSubstring("Seed candidate provider *aerospike.scriptedSeedProvider failed and no seed host is left: scripted refresh failure (merge_policy discovery_only, configured seeds: 0)"))
+			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
+				"Seed candidate provider *aerospike.scriptedSeedProvider failed: scripted refresh failure",
+			}))
+		})
+
 		gg.It("fails start when discovery errors and no seed is left", func() {
 			policy := NewClientPolicy()
 			policy.SeedProvider = &scriptedSeedProvider{results: [][]*Host{nil}, periodic: true, deadline: true}
@@ -882,6 +924,16 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 
 			gm.Expect(serr).To(gm.HaveOccurred())
 			gm.Expect(serr.Error()).To(gm.ContainSubstring("no seed host is left"))
+		})
+
+		gg.It("fails client creation when the first refresh returns no hosts and there are no constructor seeds", func() {
+			provider := &scriptedSeedProvider{results: [][]*Host{{}}, periodic: true, deadline: true}
+			policy := NewClientPolicy()
+			policy.SeedProvider = provider
+			policy.SeedMergePolicy = SeedMergePolicyReplace
+			policy.DiscoveryExecutionMode = DiscoveryExecutionTend
+
+			expectNoSeedsLeftClientFailure(policy, provider)
 		})
 	})
 
@@ -1046,6 +1098,12 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(serr).To(gm.HaveOccurred())
 			gm.Expect(serr.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
 			gm.Expect(serr.Error()).To(gm.ContainSubstring("no seed host is left"))
+		})
+
+		gg.It("fails client creation when the first refresh returns no hosts and there are no constructor seeds", func() {
+			provider := &scriptedSeedProvider{results: [][]*Host{{}}, periodic: true}
+
+			expectNoSeedsLeftClientFailure(threadClientPolicy(provider, 0), provider)
 		})
 
 		gg.It("fails start when a panicking periodic provider leaves no seed", func() {

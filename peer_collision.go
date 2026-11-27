@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"github.com/aerospike/aerospike-client-go/v8/logger"
+	"github.com/aerospike/aerospike-client-go/v8/types"
 )
 
 // validatePeer sets peer.validated from the first address of the peer that
@@ -43,7 +44,11 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 			// failing peer can be correlated against server-side membership
 			// (asadm / `peers-clear-std`). `host` here is the post-IpMap target
 			// address; the pre-translation address is logged in peers_parser.go.
-			logger.Logger.Warn("Add node `%s` (peer node `%s`) failed: `%s`", host, p.nodeName, err)
+			logPeerFailure := logger.Logger.Warn
+			if err.Matches(types.ALTERNATE_ADDRESS_MISSING) {
+				logPeerFailure = logger.Logger.Error
+			}
+			logPeerFailure("Add node `%s` (peer node `%s`) failed: `%s`", host, p.nodeName, err)
 			continue
 		}
 

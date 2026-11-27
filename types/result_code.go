@@ -27,6 +27,10 @@ const (
 	// client initialization and no usable seed host was left.
 	SEED_DISCOVERY_FAILED ResultCode = -27
 
+	// ALTERNATE_ADDRESS_MISSING means UseServicesAlternate is set and a node
+	// advertises no alternate access address.
+	ALTERNATE_ADDRESS_MISSING ResultCode = -28
+
 	// TRANSLATION_COLLISION means a node was left with no address of its own.
 	TRANSLATION_COLLISION ResultCode = -26
 
@@ -363,6 +367,9 @@ const (
 func ResultCodeToString(resultCode ResultCode) string {
 	switch ResultCode(resultCode) {
 
+	case ALTERNATE_ADDRESS_MISSING:
+		return "Node has no alternate access address"
+
 	case SEED_DISCOVERY_FAILED:
 		return "Seed discovery failed and no usable seed host was left"
 
@@ -696,6 +703,8 @@ func ResultCodeToString(resultCode ResultCode) string {
 
 func (rc ResultCode) String() string {
 	switch rc {
+	case ALTERNATE_ADDRESS_MISSING:
+		return "ALTERNATE_ADDRESS_MISSING"
 	case SEED_DISCOVERY_FAILED:
 		return "SEED_DISCOVERY_FAILED"
 	case TRANSLATION_COLLISION:

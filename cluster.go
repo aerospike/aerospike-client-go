@@ -228,6 +228,9 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 	newCluster.seedRefresher = refresher
 
 	initialSeeds, rerr := refresher.start()
+	if rerr == nil && len(initialSeeds) == 0 && loadedPolicy.SeedProvider != nil {
+		rerr = refresher.noSeedLeft("returned no hosts and no seed host is left")
+	}
 	if rerr != nil {
 		refresher.abort()
 		return nil, rerr
@@ -1016,7 +1019,11 @@ func (clstr *Cluster) seedNodes(seedArrayCopy []*Host) (newSeedsFound bool, errC
 			}
 			err := nv.seedNodes(clstr, seed.host, nodesToAdd)
 			if err != nil {
-				logger.Logger.Warn("Seed %s failed: %s", seed.host.String(), err.Error())
+				logSeedFailure := logger.Logger.Warn
+				if err.Matches(types.ALTERNATE_ADDRESS_MISSING) {
+					logSeedFailure = logger.Logger.Error
+				}
+				logSeedFailure("Seed %s failed: %s", seed.host.String(), err.Error())
 				errChan <- err
 				return
 			}

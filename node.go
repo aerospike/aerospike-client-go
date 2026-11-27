@@ -356,7 +356,7 @@ func (nd *Node) refreshPeers(peers *peers) {
 	}
 
 	for _, missingNodeName := range peerParser.missingAlternates {
-		logger.Logger.Error("Node %s has no alternate address while UseServicesAlternate is set", missingNodeName)
+		logger.Logger.Error("%s", newAlternateAddressMissing(missingNodeName, nil))
 	}
 	if len(peerParser.missingAlternates) > 0 {
 		peers.partialView.Set(true)

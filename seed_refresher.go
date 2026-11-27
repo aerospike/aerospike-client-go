@@ -224,7 +224,6 @@ func (refresher *seedRefresher) startThreadMode() ([]*Host, Error) {
 		}
 		refresher.firstAbandoned = true
 		refresher.firstMu.Unlock()
-		logger.Logger.Warn("Seed candidate provider %s did not finish the initial refresh within %s; starting from the configured seeds", refresher.providerName, refresher.refreshTimeout)
 		return refresher.resolveStartupSeeds(nil, fmt.Errorf("the initial refresh did not finish within %s", refresher.refreshTimeout))
 	}
 }
@@ -240,13 +239,24 @@ func (refresher *seedRefresher) takeFirstResult() ([]*Host, Error) {
 // seeds, stores that list for later overrun restore, and fails only when the
 // provider errored and no seed is left.
 func (refresher *seedRefresher) resolveStartupSeeds(discovered []*Host, refreshErr error) ([]*Host, Error) {
+	if refreshErr != nil {
+		logger.Logger.Warn("Seed candidate provider %s failed: %s", refresher.providerName, refreshErr.Error())
+	}
+
 	merged := refresher.merge(discovered, true)
 	if refreshErr != nil && len(merged) == 0 {
-		return nil, newError(types.SEED_DISCOVERY_FAILED, "Seed candidate provider "+refresher.providerName+" failed and no seed host is left: "+refreshErr.Error())
+		return nil, refresher.noSeedLeft("failed and no seed host is left: " + refreshErr.Error())
 	}
 
 	refresher.startupSeeds = copyHosts(merged)
 	return merged, nil
+}
+
+// noSeedLeft reports a startup with no seed host to dial, naming the merge
+// policy and the number of configured seeds.
+func (refresher *seedRefresher) noSeedLeft(outcome string) Error {
+	return newError(types.SEED_DISCOVERY_FAILED, fmt.Sprintf("Seed candidate provider %s %s (merge_policy %s, configured seeds: %d)",
+		refresher.providerName, outcome, refresher.mergePolicy, len(refresher.staticSeeds)))
 }
 
 // refreshLoop is the thread-mode goroutine. The first result is handed to
