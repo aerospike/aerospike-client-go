@@ -2075,6 +2075,25 @@ end
 			expectBatchRefused(clientWithoutVectorSupport.BatchOperate(nil, writes), keys)
 		})
 
+		gg.It("leaves every record of a refused batch write out of doubt, since nothing was sent", func() {
+			keys := twoKeysOnOneNode()
+			// A connection to the node already exists, so the batch is refused on its
+			// first attempt rather than after waiting for one.
+			_, err := clientWithoutVectorSupport.Exists(nil, keys[0])
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			writes := make([]as.BatchRecordIfc, len(keys))
+			for index, batchKey := range keys {
+				writes[index] = as.NewBatchWrite(nil, batchKey, as.PutOp(as.NewBin(binName, vector)))
+			}
+			err = clientWithoutVectorSupport.BatchOperate(nil, writes)
+
+			expectBatchRefused(err, keys)
+			gm.Expect(err.IsInDoubt()).To(gm.BeFalse(), err.Error())
+			for _, write := range writes {
+				gm.Expect(write.BatchRec().InDoubt).To(gm.BeFalse())
+			}
+		})
+
 		gg.It("refuses a batch UDF of several records on one node whose arguments carry a vector", func() {
 			// Refused before sending, so the UDF module does not need to exist.
 			keys := twoKeysOnOneNode()
