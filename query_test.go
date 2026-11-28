@@ -2295,11 +2295,14 @@ var _ = gg.Describe("Query Top-K", func() {
 // is set, so a retry shows as MAX_RETRIES_EXCEEDED or as a late end.
 var _ = gg.Describe("Query run-time limits", func() {
 	const (
-		recordCount  = 400
-		runTime      = 2 * time.Second
-		runTimeLimit = 500 * time.Millisecond
-		k            = 5
-		maxRetries   = 5
+		// recordsPerSecond is the rate per node. The server does not slow a
+		// query below about 100 records per second, so a longer run comes from
+		// more records, not a lower rate.
+		recordsPerSecond = 200
+		runTime          = 2 * time.Second
+		runTimeLimit     = 500 * time.Millisecond
+		k                = 5
+		maxRetries       = 5
 		// stopMargin is how late a run may end after its deadline.
 		stopMargin = 500 * time.Millisecond
 	)
@@ -2310,6 +2313,7 @@ var _ = gg.Describe("Query run-time limits", func() {
 		keys           []*as.Key
 		namespaceLimit string
 		limitSupported bool
+		recordCount    int
 	)
 
 	queryTimeout := []ast.ResultCode{ast.QUERY_TIMEOUT}
@@ -2338,13 +2342,15 @@ var _ = gg.Describe("Query run-time limits", func() {
 		gg.DeferCleanup(setConfigOnEveryNode, command(0))
 	}
 
-	recordsPerSecond := func() int {
-		return max(1, recordCount/(len(client.GetNodes())*int(runTime/time.Second)))
+	// recordsFor returns how many records make a throttled run last about run
+	// on every node.
+	recordsFor := func(run time.Duration) int {
+		return len(client.GetNodes()) * recordsPerSecond * int(run/time.Second)
 	}
 
 	throttledPolicy := func() *as.QueryPolicy {
 		policy := as.NewQueryPolicy()
-		policy.RecordsPerSecond = recordsPerSecond()
+		policy.RecordsPerSecond = recordsPerSecond
 		policy.MaxRetries = maxRetries
 		return policy
 	}
@@ -2385,6 +2391,7 @@ var _ = gg.Describe("Query run-time limits", func() {
 		namespaceLimit, limitSupported = serverConfig("namespace;id="+ns, "query-max-run-time-ms")
 
 		set = randString(50)
+		recordCount = recordsFor(runTime)
 		keys = make([]*as.Key, 0, recordCount)
 		for i := 0; i < recordCount; i++ {
 			key, err := as.NewKey(ns, set, i)
@@ -2522,9 +2529,14 @@ var _ = gg.Describe("Query run-time limits", func() {
 
 		gg.It("waits past the default read limit with no total and no socket timeout, and leaves the policy as it was", func() {
 			setRunTimeLimit(0)
+			// Twice the records double the run, well past the 2 second read limit.
+			for i := recordCount; i < recordsFor(2*runTime); i++ {
+				key, err := as.NewKey(ns, set, i)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(client.PutBins(nil, key, as.NewBin("score", i))).To(gm.Succeed())
+				keys = append(keys, key)
+			}
 			policy := throttledPolicy()
-			// Half the rate doubles the run, well past the 2 second read limit.
-			policy.RecordsPerSecond = max(1, recordsPerSecond()/2)
 			policy.SocketTimeout = 0
 			policy.TotalTimeout = 0
 
@@ -2541,15 +2553,14 @@ var _ = gg.Describe("Query run-time limits", func() {
 		gg.It("stops at 10 seconds with TIMEOUT when a scan with no total and no socket timeout runs longer", func() {
 			const noTimeoutWait = 10 * time.Second
 			setRunTimeLimit(0)
-			// Three times the records at half the rate run the scan about 12 seconds.
-			for i := recordCount; i < 3*recordCount; i++ {
+			// Six times the records run the scan about 12 seconds.
+			for i := recordCount; i < recordsFor(6*runTime); i++ {
 				key, err := as.NewKey(ns, set, i)
 				gm.Expect(err).ToNot(gm.HaveOccurred())
 				gm.Expect(client.PutBins(nil, key, as.NewBin("score", i))).To(gm.Succeed())
 				keys = append(keys, key)
 			}
 			policy := throttledPolicy()
-			policy.RecordsPerSecond = max(1, recordsPerSecond()/2)
 			policy.SocketTimeout = 0
 			policy.TotalTimeout = 0
 
@@ -2647,7 +2658,7 @@ var _ = gg.Describe("Query run-time limits", func() {
 		func(testCase runTimeCase) {
 			setRunTimeLimit(testCase.serverLimit)
 			policy := as.NewScanPolicy()
-			policy.RecordsPerSecond = recordsPerSecond()
+			policy.RecordsPerSecond = recordsPerSecond
 
 			start := time.Now()
 			records, err := drain(client.ScanAll(policy, ns, set, "score"))
