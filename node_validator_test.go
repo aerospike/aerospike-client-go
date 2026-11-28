@@ -178,17 +178,39 @@ var _ = gg.Describe("Seed validation against a scripted server", gg.Label("disco
 		gm.Expect(validator.primaryHost.Port).To(gm.Equal(seed.Port))
 	})
 
-	gg.It("fails client creation with TRANSLATION_MISS under the connect error when the only seed is a strict miss", func() {
-		policy := strictPolicy(map[string]string{"10.9.9.9:999": "unused.example.com:1"})
-		policy.Timeout = 2 * time.Second
+	gg.It("returns TRANSLATION_MISS on connect only when no seed is usable", func() {
+		usableServer, serr := newFakeInfoServer()
+		gm.Expect(serr).ToNot(gm.HaveOccurred())
+		defer usableServer.close()
+		usableSeed := usableServer.host()
+		usableServer.setReply("service-clear-alt", "10.88.0.8:3100")
+		usableServer.setReply("replicas", stubReplicas(true))
+		usableServer.setReply("peers-clear-alt", "1,3000,[]")
+		usableServer.setReply("peers-clear-std", "1,3000,[]")
+
+		missSeed := server.host()
 		server.setReply("service-clear-alt", "10.88.0.7:3100")
 
-		client, err := NewClientWithPolicyAndHost(policy, server.host())
+		policy := strictPolicy(map[string]string{"10.88.0.8:3100": usableSeed.Name + ":" + strconv.Itoa(usableSeed.Port)})
+		policy.Timeout = 2 * time.Second
+
+		client, err := NewClientWithPolicyAndHost(policy, missSeed)
 
 		gm.Expect(client).To(gm.BeNil())
 		gm.Expect(err).To(gm.HaveOccurred())
 		gm.Expect(err.Matches(types.INVALID_NODE_ERROR)).To(gm.BeTrue())
 		gm.Expect(err.Matches(types.TRANSLATION_MISS)).To(gm.BeTrue())
+
+		logs := captureWarnLogs()
+		client, err = NewClientWithPolicyAndHost(policy, missSeed, usableSeed)
+
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		defer client.Close()
+		nodes := client.GetNodes()
+		gm.Expect(nodes).To(gm.HaveLen(1))
+		gm.Expect(nodes[0].host.Name).To(gm.Equal(usableSeed.Name))
+		gm.Expect(nodes[0].host.Port).To(gm.Equal(usableSeed.Port))
+		gm.Expect(logs.snapshot()).To(gm.ContainElement(gm.And(gm.HavePrefix("Seed "+missSeed.String()+" failed: "), gm.ContainSubstring("has no mapping for node FAKE000000000001 advertised address 10.88.0.7:3100"))))
 	})
 
 	gg.It("replaces a load balancer seed with its translated advertised address", func() {
