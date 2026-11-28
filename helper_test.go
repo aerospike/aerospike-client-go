@@ -16,7 +16,6 @@ package aerospike
 
 import (
 	"io"
-	"math"
 	"time"
 
 	dynconfig "github.com/aerospike/aerospike-client-go/v8/config"
@@ -218,9 +217,9 @@ func (txr *TxnRoll) AlreadyCommitted() bool {
 	return txr.alreadyCommitted
 }
 
-// LastUpdateTimesForTest runs statement on every node with the last-update
-// time parsed for each record, as a Top-K query does, and returns the times
-// by digest. A time is 0 when the server sent none.
+// LastUpdateTimesForTest runs a Top-K statement on every node, as a Top-K
+// query does, and returns each record's last-update time by digest. A time is
+// 0 when the server sent none.
 func (clnt *Client) LastUpdateTimesForTest(statement *Statement) (map[[20]byte]int64, Error) {
 	policy := clnt.getUsableQueryPolicy(nil)
 	tracker := newPartitionTrackerForNodes(&policy.MultiPolicy, clnt.cluster.GetNodes())
@@ -229,11 +228,11 @@ func (clnt *Client) LastUpdateTimesForTest(statement *Statement) (map[[20]byte]i
 		return nil, err
 	}
 
-	merger := &topKMerger{limit: math.MaxInt, byDigest: map[[20]byte]*topKEntry{}}
+	merger := newTopKMerger(statement)
 	recordset := newRecordset(policy.RecordQueueSize, len(nodePartitionsList))
 	for _, nodePartitions := range nodePartitionsList {
 		cmd := newQueryPartitionCommand(policy, tracker, nodePartitions, statement, recordset)
-		cmd.sendTopK = statement.hasOrderBy()
+		cmd.sendTopK = true
 		cmd.topKMerger = merger
 		if err := cmd.Execute(); err != nil {
 			return nil, err

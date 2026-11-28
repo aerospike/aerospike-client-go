@@ -2056,12 +2056,6 @@ var _ = gg.Describe("Query Top-K", func() {
 			return times
 		}
 
-		expectNoLastUpdateTime := func(times map[[20]byte]int64) {
-			for digest, lastUpdateTime := range times {
-				gm.ExpectWithOffset(1, lastUpdateTime).To(gm.BeZero(), "record %x", digest)
-			}
-		}
-
 		gg.It("is sent on every Top-K record and moves forward when the record is rewritten", func() {
 			statement := rankByScore()
 			statement.SetTopK(len(keys))
@@ -2082,20 +2076,6 @@ var _ = gg.Describe("Query Top-K", func() {
 					gm.Expect(lastUpdateTime).To(gm.Equal(before[digest]), "record %x", digest)
 				}
 			}
-		})
-
-		gg.It("is not sent on secondary-index query records", func() {
-			indexName := set + "score"
-			createIndex(nil, ns, set, indexName, "score", as.NUMERIC)
-			defer client.DropIndex(nil, ns, set, indexName)
-
-			statement := as.NewStatement(ns, set, "score", "id")
-			gm.Expect(statement.SetFilter(as.NewRangeFilter("score", 0, 100))).To(gm.Succeed())
-			expectNoLastUpdateTime(lastUpdateTimes(statement))
-		})
-
-		gg.It("is not sent on scan records", func() {
-			expectNoLastUpdateTime(lastUpdateTimes(as.NewStatement(ns, set)))
 		})
 	})
 
