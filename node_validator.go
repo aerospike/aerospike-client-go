@@ -54,6 +54,9 @@ type nodeValidator struct {
 
 	seedOnlyCluster    bool
 	detectLoadBalancer bool
+	// requireSeedTranslation rejects a seed none of whose own addresses translate
+	// under strict, loopback seeds included.
+	requireSeedTranslation bool
 
 	sessionInfo *sessionInfo
 
@@ -65,6 +68,7 @@ func (ndv *nodeValidator) seedNodes(cluster *Cluster, host *Host, nodesToAdd nod
 	if err := ndv.setAliases(host); err != nil {
 		return err
 	}
+	ndv.requireSeedTranslation = !ndv.seedOnlyCluster && cluster.translationOnMiss == TranslationMissStrict
 
 	found := false
 	var resultErr Error
@@ -325,7 +329,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 	}
 
 	addressCommand := clientPolicy.serviceString()
-	if (ndv.detectLoadBalancer && !ndv.seedOnlyCluster) || clientPolicy.UseServicesAlternate {
+	if (ndv.detectLoadBalancer && !ndv.seedOnlyCluster) || clientPolicy.UseServicesAlternate || ndv.requireSeedTranslation {
 		infoKeys = append(infoKeys, addressCommand)
 	}
 
@@ -398,6 +402,10 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 		}
 		if hostAddress, err = peerParser.readHosts(alias.TLSName); err != nil {
 			logger.Logger.Error("Failed to parse `%s` results... err: %s", alias.String(), err.Error())
+		}
+
+		if ndv.requireSeedTranslation && len(hostAddress) == 0 && peerParser.translationMiss != nil {
+			return peerParser.translationMiss
 		}
 
 		if len(hostAddress) > 0 {

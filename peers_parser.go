@@ -115,6 +115,9 @@ type peerListParser struct {
 	parsedHostCount   int
 	missingAlternates []string
 
+	// translationMiss is the first strict translation miss.
+	translationMiss Error
+
 	// translatedHosts collects the current peer's hosts that translation changed.
 	translatedHosts map[*Host]bool
 }
@@ -253,6 +256,9 @@ func (p *peerListParser) ParseHost(host string) (*Host, Error) {
 		translated, err := p.cluster.translate(p.nodeName, p.tlsName, addr, port)
 		if err != nil {
 			logger.Logger.Warn("%s", err)
+			if p.translationMiss == nil {
+				p.translationMiss = err
+			}
 			return nil, nil
 		}
 		changed = translated.Name != addr || translated.Port != port

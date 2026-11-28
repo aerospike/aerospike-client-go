@@ -109,24 +109,86 @@ var _ = gg.Describe("Seed validation against a scripted server", gg.Label("disco
 		gm.Expect(logs.snapshot()).To(gm.ContainElement(gm.And(gm.HavePrefix("Seed "+server.host().String()+" failed: "), gm.ContainSubstring("has no alternate-access-address and UseServicesAlternate is true"))))
 	})
 
-	gg.It("keeps the seed itself when its advertised service address is a strict miss", func() {
-		translator, terr := NewPortMapAddressTranslator(map[string]string{"10.9.9.9:999": "unused.example.com:1"})
+	strictPolicy := func(mapping map[string]string) *ClientPolicy {
+		translator, terr := NewPortMapAddressTranslator(mapping)
 		gm.Expect(terr).ToNot(gm.HaveOccurred())
 
 		policy := NewClientPolicy()
 		policy.UseServicesAlternate = true
 		policy.AddressTranslator = translator
 		policy.TranslationOnMiss = TranslationMissStrict
-		cluster := newValidationCluster(policy)
+		return policy
+	}
+
+	gg.It("rejects a seed whose own advertised address is a strict miss", func() {
+		cluster := newValidationCluster(strictPolicy(map[string]string{"10.9.9.9:999": "unused.example.com:1"}))
 		server.setReply("service-clear-alt", "10.88.0.7:3100")
 
-		validator := &nodeValidator{}
+		validator := &nodeValidator{requireSeedTranslation: true}
 		err := validator.validateNode(cluster, server.host())
+
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Matches(types.TRANSLATION_MISS)).To(gm.BeTrue())
+		gm.Expect(err.Error()).To(gm.ContainSubstring("node FAKE000000000001 advertised address 10.88.0.7:3100"))
+	})
+
+	gg.It("keeps a seed with at least one own address that translates under strict", func() {
+		serverAddress := server.host()
+		cluster := newValidationCluster(strictPolicy(map[string]string{
+			"10.88.0.8:3100": serverAddress.Name + ":" + strconv.Itoa(serverAddress.Port),
+		}))
+		server.setReply("service-clear-alt", "10.88.0.7:3100,10.88.0.8:3100")
+
+		validator := &nodeValidator{requireSeedTranslation: true}
+		err := validator.validateNode(cluster, serverAddress)
 
 		gm.Expect(err).ToNot(gm.HaveOccurred())
 		gm.Expect(validator.name).To(gm.Equal("FAKE000000000001"))
-		gm.Expect(validator.primaryHost.Name).To(gm.Equal(server.host().Name))
-		gm.Expect(validator.primaryHost.Port).To(gm.Equal(server.host().Port))
+		gm.Expect(validator.primaryHost.Name).To(gm.Equal(serverAddress.Name))
+		gm.Expect(validator.primaryHost.Port).To(gm.Equal(serverAddress.Port))
+	})
+
+	gg.It("rejects a loopback seed under strict when its own address has no mapping, with UseServicesAlternate off", func() {
+		policy := strictPolicy(map[string]string{"10.9.9.9:999": "unused.example.com:1"})
+		policy.UseServicesAlternate = false
+		cluster := newValidationCluster(policy)
+		server.setReply("service-clear-std", "10.88.0.7:3100")
+
+		validator := &nodeValidator{requireSeedTranslation: true}
+		err := validator.validateNode(cluster, server.host())
+
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Matches(types.TRANSLATION_MISS)).To(gm.BeTrue())
+		gm.Expect(err.Error()).To(gm.ContainSubstring("node FAKE000000000001 advertised address 10.88.0.7:3100"))
+	})
+
+	gg.It("keeps a loopback seed under strict when its own address maps, with UseServicesAlternate off", func() {
+		seed := server.host()
+		policy := strictPolicy(map[string]string{"10.88.0.8:3100": seed.Name + ":" + strconv.Itoa(seed.Port)})
+		policy.UseServicesAlternate = false
+		cluster := newValidationCluster(policy)
+		server.setReply("service-clear-std", "10.88.0.8:3100")
+
+		validator := &nodeValidator{requireSeedTranslation: true}
+		err := validator.validateNode(cluster, seed)
+
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gm.Expect(validator.name).To(gm.Equal("FAKE000000000001"))
+		gm.Expect(validator.primaryHost.Name).To(gm.Equal(seed.Name))
+		gm.Expect(validator.primaryHost.Port).To(gm.Equal(seed.Port))
+	})
+
+	gg.It("fails client creation with TRANSLATION_MISS under the connect error when the only seed is a strict miss", func() {
+		policy := strictPolicy(map[string]string{"10.9.9.9:999": "unused.example.com:1"})
+		policy.Timeout = 2 * time.Second
+		server.setReply("service-clear-alt", "10.88.0.7:3100")
+
+		client, err := NewClientWithPolicyAndHost(policy, server.host())
+
+		gm.Expect(client).To(gm.BeNil())
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Matches(types.INVALID_NODE_ERROR)).To(gm.BeTrue())
+		gm.Expect(err.Matches(types.TRANSLATION_MISS)).To(gm.BeTrue())
 	})
 
 	gg.It("replaces a load balancer seed with its translated advertised address", func() {
