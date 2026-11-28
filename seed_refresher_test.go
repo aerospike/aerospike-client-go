@@ -896,7 +896,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			}))
 		})
 
-		gg.It("warns and names the merge policy and configured seed count when the first refresh fails and no seed is left", func() {
+		gg.It("warns and fails with the provider's error as the cause when the first refresh fails and no seed is left", func() {
 			logs := captureWarnLogs()
 			refresher, _ := newTendRefresherOn(&scriptedSeedProvider{results: [][]*Host{nil}, periodic: true, deadline: true}, SeedMergePolicyDiscoveryOnly, nil, 100*time.Millisecond)
 
@@ -904,7 +904,8 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 
 			gm.Expect(serr).To(gm.HaveOccurred())
 			gm.Expect(serr.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
-			gm.Expect(serr.Error()).To(gm.ContainSubstring("Seed candidate provider *aerospike.scriptedSeedProvider failed and no seed host is left: scripted refresh failure (merge_policy discovery_only, configured seeds: 0)"))
+			gm.Expect(serr.Error()).To(gm.ContainSubstring("Seed candidate provider *aerospike.scriptedSeedProvider failed and no seed host is left (merge_policy discovery_only, configured seeds: 0)\n  scripted refresh failure"))
+			gm.Expect(errors.Is(serr, errScriptedRefresh)).To(gm.BeTrue())
 			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
 				"Seed candidate provider *aerospike.scriptedSeedProvider failed: scripted refresh failure",
 			}))

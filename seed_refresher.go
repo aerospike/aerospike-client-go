@@ -245,17 +245,15 @@ func (refresher *seedRefresher) resolveStartupSeeds(discovered []*Host, refreshE
 
 	merged := refresher.merge(discovered, true)
 	if refreshErr != nil && len(merged) == 0 {
-		return nil, refresher.noSeedLeft("failed and no seed host is left: " + refreshErr.Error())
+		return nil, refresher.noSeedLeft("failed and no seed host is left", refreshErr)
 	}
 
 	refresher.startupSeeds = copyHosts(merged)
 	return merged, nil
 }
 
-// noSeedLeft reports a startup with no seed host to dial, naming the merge
-// policy and the number of configured seeds.
-func (refresher *seedRefresher) noSeedLeft(outcome string) Error {
-	return newError(types.SEED_DISCOVERY_FAILED, fmt.Sprintf("Seed candidate provider %s %s (merge_policy %s, configured seeds: %d)",
+func (refresher *seedRefresher) noSeedLeft(outcome string, cause error) Error {
+	return newErrorAndWrap(cause, types.SEED_DISCOVERY_FAILED, fmt.Sprintf("Seed candidate provider %s %s (merge_policy %s, configured seeds: %d)",
 		refresher.providerName, outcome, refresher.mergePolicy, len(refresher.staticSeeds)))
 }
 

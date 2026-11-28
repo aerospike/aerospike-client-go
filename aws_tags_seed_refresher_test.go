@@ -92,7 +92,8 @@ var _ = gg.Describe("AWS tags seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(seeds).To(gm.BeNil())
 			gm.Expect(startErr).ToNot(gm.BeNil())
 			gm.Expect(startErr.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
-			gm.Expect(startErr.Error()).To(gm.ContainSubstring("Seed candidate provider aws-tags failed and no seed host is left: AWS EC2 seed provider: DescribeInstances timed out after 80ms"))
+			gm.Expect(startErr.Error()).To(gm.ContainSubstring("Seed candidate provider aws-tags failed and no seed host is left (merge_policy " +
+				refresher.mergePolicy.String() + ", configured seeds: 0)\n  AWS EC2 seed provider: DescribeInstances timed out after 80ms"))
 			gm.Expect(startErr.Error()).ToNot(gm.ContainSubstring("the initial refresh did not finish within"))
 			gm.Expect(recorder.count()).To(gm.Equal(0))
 		})

@@ -229,7 +229,7 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 
 	initialSeeds, rerr := refresher.start()
 	if rerr == nil && len(initialSeeds) == 0 && loadedPolicy.SeedProvider != nil {
-		rerr = refresher.noSeedLeft("returned no hosts and no seed host is left")
+		rerr = refresher.noSeedLeft("returned no hosts and no seed host is left", nil)
 	}
 	if rerr != nil {
 		refresher.abort()
