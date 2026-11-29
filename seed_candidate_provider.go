@@ -41,8 +41,9 @@ type SeedCandidateContext struct {
 // var _ io.Closer = (*myProvider)(nil) so the build checks the signature.
 type SeedCandidateProvider interface {
 	// RefreshSeedCandidates returns seed candidates in preference order.
-	// An empty list is valid, not an error. A host with a port outside
-	// 1-65535 is dropped with a warning.
+	// An empty list is valid, not an error. A nil host, an empty name or a
+	// port outside 1-65535 fails the whole refresh, unless the host matches
+	// a configured seed.
 	RefreshSeedCandidates(seedContext *SeedCandidateContext) ([]*Host, error)
 
 	// NeedsPeriodicRefresh is true when candidates can change over time.

@@ -151,6 +151,7 @@ type ClientPolicy struct {
 
 	// AddressTranslator remaps advertised addresses to client-reachable ones.
 	// Nil uses a static-map over IpMap, matching today's IpMap behaviour.
+	// A translator replaced by the YAML config file is not closed.
 	AddressTranslator AddressTranslator //= nil
 
 	// TranslationOnMiss is used when the translator has no mapping.
@@ -160,7 +161,8 @@ type ClientPolicy struct {
 
 	// SeedProvider supplies bootstrap and re-seed hosts. Nil uses the
 	// constructor seeds, matching today's behaviour. A provider shared
-	// between clients is closed by each of them.
+	// between clients is closed by each of them. A provider replaced by the
+	// YAML config file is not closed.
 	SeedProvider SeedCandidateProvider //= nil
 
 	// SeedMergePolicy combines the constructor seeds with discovered ones.
@@ -527,8 +529,8 @@ func (cp *ClientPolicy) mapStatic(dynConfig *DynConfig) *ClientPolicy {
 		if currentConfig.Static.Client.UseServicesAlternate != nil {
 			cp.UseServicesAlternate = *currentConfig.Static.Client.UseServicesAlternate
 		}
-		cp.applyStaticTranslation(currentConfig.Static.Client.Translation, dynConfig.registeredTranslator)
-		cp.applyStaticDiscovery(currentConfig.Static.Client.Discovery, dynConfig.registeredSeedProvider)
+		cp.applyStaticTranslation(currentConfig.Static.Client.Translation, dynConfig.registeredTranslator, dynConfig.dsn)
+		cp.applyStaticDiscovery(currentConfig.Static.Client.Discovery, dynConfig.registeredSeedProvider, dynConfig.dsn)
 	}
 
 	return cp
@@ -537,8 +539,9 @@ func (cp *ClientPolicy) mapStatic(dynConfig *DynConfig) *ClientPolicy {
 // applyStaticDiscovery maps the static.client.discovery keys onto this policy.
 // An invalid merge_policy or execution_mode is logged and the code-level value
 // is kept. Millisecond durations are copied as-is. Tend-mode range checks run
-// when the cluster is created.
-func (cp *ClientPolicy) applyStaticDiscovery(discovery *dynconfig.DiscoveryConfig, registeredSeedProvider SeedCandidateProvider) {
+// when the cluster is created. A provider set in code and replaced by the file
+// is logged and not closed.
+func (cp *ClientPolicy) applyStaticDiscovery(discovery *dynconfig.DiscoveryConfig, registeredSeedProvider SeedCandidateProvider, configSource string) {
 	if discovery == nil {
 		return
 	}
@@ -548,10 +551,16 @@ func (cp *ClientPolicy) applyStaticDiscovery(discovery *dynconfig.DiscoveryConfi
 	//   aws-tags        → registeredSeedProvider (built once at NewClient)
 	//   registered name → registeredSeedProvider (factory ran once at NewClient)
 	if discovery.Provider != nil {
+		fileProvider, replaces := registeredSeedProvider, registeredSeedProvider != nil
 		if *discovery.Provider == seedProviderNameStatic {
-			cp.SeedProvider = nil
-		} else if registeredSeedProvider != nil {
-			cp.SeedProvider = registeredSeedProvider
+			fileProvider, replaces = nil, true
+		}
+		if replaces {
+			if cp.SeedProvider != nil {
+				logger.Logger.Warn("Seed provider %s set in code is replaced by static.client.discovery.provider %s in %s",
+					seedProviderDisplayName(cp.SeedProvider), *discovery.Provider, configSource)
+			}
+			cp.SeedProvider = fileProvider
 		}
 	}
 	if discovery.MergePolicy != nil {
@@ -581,8 +590,9 @@ func (cp *ClientPolicy) applyStaticDiscovery(discovery *dynconfig.DiscoveryConfi
 
 // applyStaticTranslation maps the static.client.translation keys. A block
 // that is not a valid translator is logged and ignored as a whole. An invalid
-// on_miss token is logged and the code-level value is kept.
-func (cp *ClientPolicy) applyStaticTranslation(translation *dynconfig.TranslationConfig, registeredTranslator AddressTranslator) {
+// on_miss token is logged and the code-level value is kept. A translator set in
+// code and replaced by the file is logged and not closed.
+func (cp *ClientPolicy) applyStaticTranslation(translation *dynconfig.TranslationConfig, registeredTranslator AddressTranslator, configSource string) {
 	if translation == nil {
 		return
 	}
@@ -610,17 +620,26 @@ func (cp *ClientPolicy) applyStaticTranslation(translation *dynconfig.Translatio
 	}
 
 	if translator != nil {
+		if cp.AddressTranslator != nil {
+			logger.Logger.Warn("Address translator %s set in code is replaced by static.client.translation.provider %s in %s",
+				translatorDisplayName(cp.AddressTranslator), translationProviderName(translation), configSource)
+		}
 		cp.AddressTranslator = translator
 	}
+}
+
+// translationProviderName is the static.client.translation.provider value, defaulting to static-map.
+func translationProviderName(translation *dynconfig.TranslationConfig) string {
+	if translation.Provider != nil {
+		return *translation.Provider
+	}
+	return translatorNameStaticMap
 }
 
 // translatorFromStaticConfig builds the YAML translator. A nil translator
 // with a nil error means the block leaves the default translator in place.
 func translatorFromStaticConfig(translation *dynconfig.TranslationConfig) (AddressTranslator, Error) {
-	name := translatorNameStaticMap
-	if translation.Provider != nil {
-		name = *translation.Provider
-	}
+	name := translationProviderName(translation)
 
 	if name != translatorNameStaticMap && name != translatorNamePortMap && name != translatorNamePassThrough {
 		return nil, newError(types.PARAMETER_ERROR, "Invalid static.client.translation.provider `"+name+"`. Valid values are static-map, port-map and pass-through")

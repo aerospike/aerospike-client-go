@@ -422,4 +422,58 @@ static:
 		gm.Expect(copied.RegisterSeedCandidateProvider("etcd", unusedSeedFactory)).To(gm.Succeed())
 		gm.Expect(policy.RegisterSeedCandidateProvider("etcd", unusedSeedFactory)).To(gm.Succeed())
 	})
+
+	gg.It("warns and does not close the provider and translator set in code that the file replaces", func() {
+		logs := captureWarnLogs()
+		policy := registered()
+		codeProvider := &scriptedSeedProvider{}
+		codeTranslator := &closeTrackingTranslator{}
+		policy.SeedProvider = codeProvider
+		policy.AddressTranslator = codeTranslator
+		config := registrationHarness(policy, nameOnlyYaml)
+		config.dsn = "/etc/aerospike/client.yaml"
+		config.initConfig()
+
+		patched := policy.copy().mapStatic(config)
+
+		gm.Expect(patched.SeedProvider).To(gm.BeAssignableToTypeOf(&recordingSeedProvider{}))
+		gm.Expect(patched.AddressTranslator).To(gm.BeAssignableToTypeOf(&recordingTranslator{}))
+		gm.Expect(logs.snapshot()).To(gm.ContainElements(
+			"Seed provider *aerospike.scriptedSeedProvider set in code is replaced by static.client.discovery.provider consul in /etc/aerospike/client.yaml",
+			"Address translator *aerospike.closeTrackingTranslator set in code is replaced by static.client.translation.provider nat-table in /etc/aerospike/client.yaml",
+		))
+		gm.Expect(codeProvider.closeCalls.Load()).To(gm.BeZero())
+		gm.Expect(codeTranslator.closeCalls.Load()).To(gm.BeZero())
+	})
+
+	gg.It("warns when the file's static provider replaces the provider set in code", func() {
+		logs := captureWarnLogs()
+		policy := NewClientPolicy()
+		policy.SeedProvider = &scriptedSeedProvider{}
+		config := registrationHarness(policy, `
+static:
+  client:
+    discovery:
+      provider: static
+`)
+		config.dsn = "/etc/aerospike/client.yaml"
+		config.initConfig()
+
+		patched := policy.copy().mapStatic(config)
+
+		gm.Expect(patched.SeedProvider).To(gm.BeNil())
+		gm.Expect(logs.snapshot()).To(gm.ContainElement(
+			"Seed provider *aerospike.scriptedSeedProvider set in code is replaced by static.client.discovery.provider static in /etc/aerospike/client.yaml"))
+	})
+
+	gg.It("does not warn when the file sets a provider and translator the policy did not set in code", func() {
+		logs := captureWarnLogs()
+		policy := registered()
+		config := registrationHarness(policy, nameOnlyYaml)
+		config.initConfig()
+
+		policy.copy().mapStatic(config)
+
+		gm.Expect(logs.snapshot()).ToNot(gm.ContainElement(gm.ContainSubstring("set in code is replaced")))
+	})
 })
