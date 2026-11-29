@@ -53,10 +53,6 @@ type seedRefresher struct {
 	tendInterval    time.Duration
 	refreshCadence  int
 
-	// startupSeeds is the list published at initialization, and the overrun trip
-	// restores exactly it.
-	startupSeeds []*Host
-
 	// Tend-mode consecutive overruns. Thread mode counts overruns on the
 	// same field and never trips. tripped is atomic so tests can read it.
 	overrunCount int
@@ -238,7 +234,7 @@ func (refresher *seedRefresher) takeFirstResult() ([]*Host, Error) {
 }
 
 // resolveStartupSeeds merges the first discovery result with the constructor
-// seeds, stores that list for later overrun restore, and fails only when the
+// seeds and fails only when the
 // provider errored and no seed is left.
 func (refresher *seedRefresher) resolveStartupSeeds(discovered []*Host, refreshErr error) ([]*Host, Error) {
 	if refreshErr != nil {
@@ -250,7 +246,6 @@ func (refresher *seedRefresher) resolveStartupSeeds(discovered []*Host, refreshE
 		return nil, refresher.noSeedLeft("failed and no seed host is left", refreshErr)
 	}
 
-	refresher.startupSeeds = copyHosts(merged)
 	return merged, nil
 }
 
@@ -343,8 +338,9 @@ func (refresher *seedRefresher) noteThreadOverrun(began time.Time) {
 }
 
 // tendTick runs one deadline-measured refresh on the tend goroutine every
-// refresh interval worth of tends. Three consecutive overruns disable the
-// provider and restore the startup seeds.
+// refresh interval worth of tends. A successful result is published even when
+// it overruns the deadline. Three consecutive overruns disable the provider
+// and the last published seeds stay in use.
 func (refresher *seedRefresher) tendTick(tendCount int) {
 	if refresher == nil || !refresher.periodic || refresher.executionMode != DiscoveryExecutionTend || refresher.tripped.Get() {
 		return
@@ -357,23 +353,22 @@ func (refresher *seedRefresher) tendTick(tendCount int) {
 	discovered, err := refresher.refreshOnce(int64(tendCount))
 	elapsed := time.Since(began)
 
-	if elapsed > refresher.tendDeadline {
-		refresher.overrunCount++
-		logger.Logger.Warn("Seed refresh by provider %s took %s, exceeding the tend refresh deadline %s. Consecutive overruns: %d", refresher.providerName, elapsed, refresher.tendDeadline, refresher.overrunCount)
-		if refresher.overrunCount >= seedRefreshMaxOverruns {
-			refresher.tripped.Set(true)
-			refresher.publish(copyHosts(refresher.startupSeeds))
-			logger.Logger.Error("Seed candidate provider %s exceeded the tend refresh deadline %d consecutive times. The provider is disabled for this client and the initial seeds are restored", refresher.providerName, refresher.overrunCount)
-		}
-		return
-	}
-
-	refresher.overrunCount = 0
 	if err != nil {
 		logger.Logger.Warn("Seed refresh by provider %s failed; keeping the current seeds: %s", refresher.providerName, err.Error())
+	} else {
+		refresher.publish(refresher.merge(discovered, false))
+	}
+
+	if elapsed <= refresher.tendDeadline {
+		refresher.overrunCount = 0
 		return
 	}
-	refresher.publish(refresher.merge(discovered, false))
+	refresher.overrunCount++
+	logger.Logger.Warn("Seed refresh by provider %s took %s, exceeding the tend refresh deadline %s. Consecutive overruns: %d", refresher.providerName, elapsed, refresher.tendDeadline, refresher.overrunCount)
+	if refresher.overrunCount >= seedRefreshMaxOverruns {
+		refresher.tripped.Set(true)
+		logger.Logger.Error("Seed candidate provider %s exceeded the tend refresh deadline %d consecutive times. The provider is disabled for this client and the last published seeds stay in use", refresher.providerName, refresher.overrunCount)
+	}
 }
 
 // markTending lets the tend goroutine request urgent refreshes. Call it

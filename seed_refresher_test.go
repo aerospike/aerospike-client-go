@@ -545,7 +545,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(distinct[0].TLSName).To(gm.Equal("name-a"))
 		})
 
-		gg.DescribeTable("failed or overrunning later refresh keeps the snapshot and a successful empty one is published",
+		gg.DescribeTable("a failed later refresh keeps the snapshot and a successful empty one is published, on time or late",
 			func(policy SeedMergePolicy, seeds []*Host) {
 				provider := periodicDeadlineProvider([]*Host{d1}, []*Host{d2}, nil, []*Host{}, []*Host{})
 				refresher, recorder := newTendRefresherOn(provider, policy, seeds, 20*time.Millisecond)
@@ -565,23 +565,24 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 				gm.Expect(recorder.count()).To(gm.Equal(1))
 				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(previous))
 
+				emptyWant := hostAddresses(seeds)
+				if policy == SeedMergePolicyReplace {
+					emptyWant = []string{}
+				}
+
 				provider.sleep.Store(int64(100 * time.Millisecond))
 				refresher.tendTick(30)
 				gm.Expect(provider.calls.Load()).To(gm.Equal(int64(4)))
 				gm.Expect(refresher.overrunCount).To(gm.Equal(1))
 				gm.Expect(refresher.tripped.Get()).To(gm.BeFalse())
-				gm.Expect(recorder.count()).To(gm.Equal(1))
-				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(previous))
+				gm.Expect(recorder.count()).To(gm.Equal(2))
+				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(emptyWant))
 
-				emptyWant := hostAddresses(seeds)
-				if policy == SeedMergePolicyReplace {
-					emptyWant = []string{}
-				}
 				provider.sleep.Store(0)
 				refresher.tendTick(40)
 				gm.Expect(provider.calls.Load()).To(gm.Equal(int64(5)))
 				gm.Expect(refresher.overrunCount).To(gm.Equal(0))
-				gm.Expect(recorder.count()).To(gm.Equal(2))
+				gm.Expect(recorder.count()).To(gm.Equal(3))
 				gm.Expect(recorder.last()).ToNot(gm.BeNil())
 				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(emptyWant))
 			},
@@ -596,7 +597,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 
 	gg.Describe("ownership", func() {
 
-		gg.It("is unaffected by the caller mutating its seeds and the provider mutating its results", func() {
+		gg.It("keeps its constructor seeds when the caller mutates its seeds or the returned list", func() {
 			providerResult := []*Host{NewHost("found-1.internal", 3000)}
 			provider := &scriptedSeedProvider{results: [][]*Host{providerResult}, periodic: true, deadline: true}
 
@@ -615,10 +616,9 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			merged, serr := refresher.start()
 			gm.Expect(serr).ToNot(gm.HaveOccurred())
 
-			providerResult[0].Name = "changed-too.internal"
 			merged[0].Port = 9
 
-			gm.Expect(hostAddresses(refresher.startupSeeds)).To(gm.Equal([]string{"seed-1.internal:3000", "found-1.internal:3000"}))
+			gm.Expect(hostAddresses(refresher.staticSeeds)).To(gm.Equal([]string{"seed-1.internal:3000"}))
 		})
 	})
 
@@ -775,38 +775,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(recorder.count()).To(gm.BeZero())
 		})
 
-		gg.It("discards an overrunning result, trips the circuit breaker after three consecutive overruns and restores the startup seeds", func() {
-			provider := &scriptedSeedProvider{results: [][]*Host{
-				{NewHost("found-1.internal", 3000)},
-				{NewHost("late-1.internal", 3000)},
-				{NewHost("late-2.internal", 3000)},
-				{NewHost("late-3.internal", 3000)},
-			}, periodic: true, deadline: true}
-			refresher, recorder := newTendRefresherWithDeadline(provider, SeedMergePolicyReplace, 20*time.Millisecond)
-
-			merged, err := refresher.start()
-			gm.Expect(err).ToNot(gm.HaveOccurred())
-
-			// Every refresh sleeps five times past the 20ms deadline.
-			provider.sleep.Store(int64(100 * time.Millisecond))
-
-			refresher.tendTick(10)
-			refresher.tendTick(20)
-			gm.Expect(recorder.count()).To(gm.BeZero())
-			gm.Expect(refresher.tripped.Get()).To(gm.BeFalse())
-
-			refresher.tendTick(30)
-			gm.Expect(refresher.tripped.Get()).To(gm.BeTrue())
-			gm.Expect(recorder.count()).To(gm.Equal(1))
-			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(hostAddresses(merged)))
-
-			// A tripped provider is never called again.
-			callsAtTrip := provider.calls.Load()
-			refresher.tendTick(40)
-			gm.Expect(provider.calls.Load()).To(gm.Equal(callsAtTrip))
-		})
-
-		gg.DescribeTable("trips restore the init-merge snapshot for every merge policy",
+		gg.DescribeTable("a trip keeps the last published seeds for every merge policy",
 			func(policy SeedMergePolicy, initSeeds, laterSeeds []string) {
 				found1 := NewHost("found-1.internal", 3000)
 				found2 := NewHost("found-2.internal", 3000)
@@ -829,13 +798,13 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 				refresher.tendTick(30)
 				gm.Expect(refresher.tripped.Get()).To(gm.BeFalse())
 				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(laterSeeds))
-				gm.Expect(recorder.count()).To(gm.Equal(1))
+				gm.Expect(recorder.count()).To(gm.Equal(3))
 
 				refresher.tendTick(40)
 				gm.Expect(provider.calls.Load()).To(gm.Equal(int64(5)))
 				gm.Expect(refresher.tripped.Get()).To(gm.BeTrue())
-				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(initSeeds))
-				gm.Expect(recorder.count()).To(gm.Equal(2))
+				gm.Expect(hostAddresses(recorder.last())).To(gm.Equal(laterSeeds))
+				gm.Expect(recorder.count()).To(gm.Equal(4))
 
 				callsAtTrip := provider.calls.Load()
 				refresher.tendTick(50)
@@ -869,6 +838,74 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			refresher.tendTick(50)
 
 			gm.Expect(refresher.tripped.Get()).To(gm.BeFalse())
+		})
+
+		gg.It("blocks the tend for the whole overrun, publishes the successful result and warns once", func() {
+			logs := captureWarnLogs()
+			provider := periodicDeadlineProvider([]*Host{NewHost("found-1.internal", 3000)}, []*Host{NewHost("late-1.internal", 3000)})
+			refresher, recorder := newTendRefresherWithDeadline(provider, SeedMergePolicyReplace, 20*time.Millisecond)
+
+			_, err := refresher.start()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+
+			provider.sleep.Store(int64(100 * time.Millisecond))
+			began := time.Now()
+			refresher.tendTick(10)
+			gm.Expect(time.Since(began)).To(gm.BeNumerically(">=", 100*time.Millisecond))
+
+			gm.Expect(recorder.count()).To(gm.Equal(1))
+			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal([]string{"late-1.internal:3000"}))
+			gm.Expect(refresher.overrunCount).To(gm.Equal(1))
+			gm.Expect(logs.snapshot()).To(gm.ConsistOf(gm.ContainSubstring("overruns: 1")))
+		})
+
+		gg.It("keeps the current seeds when a refresh fails and overruns the deadline", func() {
+			provider := periodicDeadlineProvider([]*Host{NewHost("found-1.internal", 3000)}, nil)
+			refresher, recorder := newTendRefresherWithDeadline(provider, SeedMergePolicyReplace, 20*time.Millisecond)
+
+			_, err := refresher.start()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+
+			provider.sleep.Store(int64(100 * time.Millisecond))
+			refresher.tendTick(10)
+
+			gm.Expect(recorder.count()).To(gm.BeZero())
+			gm.Expect(refresher.overrunCount).To(gm.Equal(1))
+		})
+
+		gg.It("keeps the last published seeds after three consecutive overruns, logs the trip once and stops calling the provider", func() {
+			logs := captureWarnLogs()
+			provider := periodicDeadlineProvider(
+				[]*Host{NewHost("found-1.internal", 3000)},
+				[]*Host{NewHost("late-1.internal", 3000)},
+				[]*Host{NewHost("late-2.internal", 3000)},
+				[]*Host{NewHost("late-3.internal", 3000)},
+			)
+			refresher, recorder := newTendRefresherWithDeadline(provider, SeedMergePolicyReplace, 20*time.Millisecond)
+
+			_, err := refresher.start()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+
+			provider.sleep.Store(int64(100 * time.Millisecond))
+			refresher.tendTick(10)
+			refresher.tendTick(20)
+			gm.Expect(refresher.tripped.Get()).To(gm.BeFalse())
+			refresher.tendTick(30)
+
+			gm.Expect(refresher.tripped.Get()).To(gm.BeTrue())
+			gm.Expect(recorder.count()).To(gm.Equal(3))
+			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal([]string{"late-3.internal:3000"}))
+
+			callsAtTrip := provider.calls.Load()
+			refresher.tendTick(40)
+			gm.Expect(provider.calls.Load()).To(gm.Equal(callsAtTrip))
+			gm.Expect(recorder.count()).To(gm.Equal(3))
+			gm.Expect(logs.snapshot()).To(gm.ConsistOf(
+				gm.ContainSubstring("overruns: 1"),
+				gm.ContainSubstring("overruns: 2"),
+				gm.ContainSubstring("overruns: 3"),
+				gm.ContainSubstring("disabled"),
+			))
 		})
 
 		gg.It("contains a panicking provider", func() {
