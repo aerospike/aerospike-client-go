@@ -14,7 +14,7 @@ on:
       - stage
   push:
     branches:
-      - CLIENT-5848-l5-driver # TODO: temp, remove post testing
+      - stage
       - CLIENT-5732-dev-pluggable-discovery # TODO: temp, remove post testing
   workflow_dispatch:
 

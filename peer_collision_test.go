@@ -445,6 +445,28 @@ var _ = gg.Describe("Peer address collisions", gg.Label("discovery"), func() {
 			gm.Expect(warned("TRANSLATION_COLLISION")).To(gm.BeFalse(), "warnings: %v", logs.snapshot())
 		})
 
+		gg.It("warns about the connection failure and does not report a collision when the peer's other address refuses connections", func() {
+			a := start(nodeA)
+			b := start(nodeB)
+			bAlias := start(nodeB)
+			refused := start(nodeD)
+			refusedAddress := local(refused)
+			advertise(
+				entry{nodeA, []string{local(a)}},
+				entry{nodeB, []string{local(b)}},
+				entry{nodeD, []string{local(bAlias), refusedAddress}},
+			)
+			refused.close()
+
+			opened := connectTending(a)
+			gm.Eventually(func() bool {
+				return warned("Add node `"+refusedAddress+"`", "peer node `"+nodeD+"`", "failed")
+			}, joinBound, 20*time.Millisecond).Should(gm.BeTrue(), "warnings: %v", logs.snapshot())
+			gm.Consistently(func() []string { return names(opened) }, settle, 50*time.Millisecond).
+				Should(gm.Equal([]string{nodeA, nodeB}))
+			gm.Expect(warned("TRANSLATION_COLLISION")).To(gm.BeFalse(), "warnings: %v", logs.snapshot())
+		})
+
 		gg.It("stops a peer that lists a known node's socket under another name first", func() {
 			a := start(nodeA)
 			b := start(nodeB)
