@@ -94,7 +94,7 @@ type AwsEc2TagSeedCandidateProviderConfig struct {
 
 	// Timeout bounds every refresh, credentials included. Must not exceed
 	// ClientPolicy.DiscoveryRefreshTimeout.
-	Timeout time.Duration //= 2000 milliseconds
+	Timeout time.Duration //= 5000 milliseconds
 
 	// Endpoint is an EC2 endpoint URL. Empty uses the regional endpoint.
 	Endpoint string //= ""

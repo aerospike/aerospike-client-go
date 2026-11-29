@@ -65,7 +65,7 @@ func expectInvalidAwsYaml(yamlText, message string) {
 
 var _ = gg.Describe("AwsEc2TagSeedCandidateProvider", gg.Label("discovery"), func() {
 
-	gg.It("refreshes periodically, refuses a tend deadline, and fills unset fields with 3000 / private_ip / 2000ms", func() {
+	gg.It("refreshes periodically, refuses a tend deadline, and fills unset fields with 3000 / private_ip / 5000ms", func() {
 		provider, err := NewAwsEc2TagSeedCandidateProvider(AwsEc2TagSeedCandidateProviderConfig{
 			Region:  "eu-west-1",
 			Filters: []AwsFilter{AwsTagFilter("aerospike-cluster", "prod-a")},
@@ -84,7 +84,7 @@ var _ = gg.Describe("AwsEc2TagSeedCandidateProvider", gg.Label("discovery"), fun
 		gm.Expect(awsProvider.String()).To(gm.Equal("aws-tags eu-west-1 {tag:aerospike-cluster=[prod-a]}"))
 	})
 
-	gg.It("treats zero Port and Timeout as 3000 and 2000ms", func() {
+	gg.It("treats zero Port and Timeout as 3000 and 5000ms", func() {
 		provider, err := NewAwsEc2TagSeedCandidateProvider(AwsEc2TagSeedCandidateProviderConfig{
 			Region:  "us-east-1",
 			Filters: []AwsFilter{{Name: "tag:a", Values: []string{"b"}}},
