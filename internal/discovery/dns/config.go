@@ -26,8 +26,11 @@ const (
 	// DefaultPort is set on hosts resolved from A and AAAA records.
 	DefaultPort = 3000
 
-	// DefaultTimeout bounds every I/O of one refresh.
-	DefaultTimeout = 80 * time.Millisecond
+	// DefaultThreadTimeout bounds every I/O of one refresh in thread execution mode.
+	DefaultThreadTimeout = 2 * time.Second
+
+	// DefaultTendTimeout bounds every I/O of one refresh in tend execution mode.
+	DefaultTendTimeout = 80 * time.Millisecond
 
 	dnsPort = 53
 )
@@ -47,7 +50,8 @@ type Config struct {
 	Names      []string
 	RecordType RecordType
 	Port       int
-	Timeout    time.Duration
+	// Timeout bounds every I/O of one refresh. Zero means the execution mode default.
+	Timeout time.Duration
 	// Servers are the original resolver addresses. Empty uses the system resolvers.
 	Servers []string
 }
@@ -86,10 +90,7 @@ func normalize(cfg Config) (Config, []string, error) {
 	}
 
 	timeout := cfg.Timeout
-	if timeout == 0 {
-		timeout = DefaultTimeout
-	}
-	if timeout <= 0 {
+	if timeout < 0 {
 		return Config{}, nil, fmt.Errorf("Invalid DNS seed provider timeout: %s", timeout)
 	}
 

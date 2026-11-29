@@ -64,7 +64,7 @@ type DnsSeedCandidateProviderConfig struct {
 	// Timeout bounds every I/O of one refresh, shared equally across Servers.
 	// Must not exceed ClientPolicy.DiscoveryRefreshTimeout in thread mode, or
 	// DiscoveryTendRefreshDeadline in tend mode.
-	Timeout time.Duration //= 80 milliseconds
+	Timeout time.Duration //= 2000 milliseconds in thread mode, 80 milliseconds in tend mode
 
 	// Servers are resolver addresses, each an IP with an optional port. An
 	// IPv6 address is bracketed when a port is given. Empty uses the system
@@ -108,11 +108,31 @@ func NewDnsSeedCandidateProvider(config DnsSeedCandidateProviderConfig) (SeedCan
 
 // RefreshSeedCandidates implements the SeedCandidateProvider interface.
 func (provider *dnsSeedCandidateProvider) RefreshSeedCandidates(seedContext *SeedCandidateContext) ([]*Host, error) {
-	candidates, err := provider.resolver.Lookup(provider.timeout)
+	timeout := provider.timeout
+	if timeout <= 0 {
+		timeout = dns.DefaultThreadTimeout
+	}
+	candidates, err := provider.resolver.Lookup(timeout)
 	if err != nil {
 		return nil, err
 	}
 	return hostsFromDNSCandidates(candidates, provider.tlsName), nil
+}
+
+// defaultDnsTimeout fills a missing DNS provider timeout with the default of
+// the execution mode. The caller's provider is not changed.
+func defaultDnsTimeout(provider SeedCandidateProvider, executionMode DiscoveryExecutionMode) SeedCandidateProvider {
+	dnsProvider, isDns := provider.(*dnsSeedCandidateProvider)
+	if !isDns || dnsProvider.timeout > 0 {
+		return provider
+	}
+
+	providerCopy := *dnsProvider
+	providerCopy.timeout = dns.DefaultThreadTimeout
+	if executionMode == DiscoveryExecutionTend {
+		providerCopy.timeout = dns.DefaultTendTimeout
+	}
+	return &providerCopy
 }
 
 // NeedsPeriodicRefresh implements the SeedCandidateProvider interface.

@@ -992,6 +992,14 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(err).ToNot(gm.HaveOccurred())
 		})
 
+		gg.It("rejects the aws default timeout above the refresh timeout", func() {
+			provider := newAwsStubProvider("", 0)
+			_, err := newSeedRefresher(threadClientPolicy(provider, 5*time.Second-time.Millisecond), staticSeeds, func([]*Host) {})
+			gm.Expect(err).To(gm.HaveOccurred())
+			gm.Expect(err.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+			gm.Expect(err.Error()).To(gm.ContainSubstring("AWS EC2 seed provider timeout 5s must be less or equal to the discovery refresh timeout 4.999s"))
+		})
+
 		gg.It("does not deadlock when the first lookup finishes before start waits", func() {
 			gm.Expect(exerciseOnTimeHandoff(staticSeeds)).To(gm.Succeed())
 		})

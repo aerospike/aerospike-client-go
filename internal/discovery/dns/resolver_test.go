@@ -106,14 +106,14 @@ func TestDefaultPortIs3000(t *testing.T) {
 	if resolver.Config().Port != DefaultPort {
 		t.Fatalf("port %d", resolver.Config().Port)
 	}
-	if resolver.Config().Timeout != DefaultTimeout {
+	if resolver.Config().Timeout != 0 {
 		t.Fatalf("timeout %s", resolver.Config().Timeout)
 	}
 	if resolver.Config().RecordType != RecordTypeA {
 		t.Fatalf("record type %d", resolver.Config().RecordType)
 	}
 
-	hosts, err := resolver.Lookup(resolver.Config().Timeout)
+	hosts, err := resolver.Lookup(DefaultThreadTimeout)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -106,6 +106,7 @@ func newSeedRefresher(policy *ClientPolicy, staticSeeds []*Host, publish func([]
 	if provider == nil {
 		provider = NewStaticSeedCandidateProvider(staticSeeds...)
 	}
+	provider = defaultDnsTimeout(provider, policy.DiscoveryExecutionMode)
 
 	refresher := &seedRefresher{
 		provider:        provider,

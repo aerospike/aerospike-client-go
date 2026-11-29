@@ -25,7 +25,7 @@ func TestNormalizeAppliesZeroDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != DefaultPort || cfg.Timeout != DefaultTimeout || cfg.RecordType != RecordTypeA {
+	if cfg.Port != DefaultPort || cfg.Timeout != 0 || cfg.RecordType != RecordTypeA {
 		t.Fatalf("got port=%d timeout=%s recordType=%d", cfg.Port, cfg.Timeout, cfg.RecordType)
 	}
 	if len(cfg.Servers) != 0 || len(dial) != 0 {

@@ -41,7 +41,7 @@ func asDnsProvider(provider SeedCandidateProvider) *dnsSeedCandidateProvider {
 
 var _ = gg.Describe("DnsSeedCandidateProvider", gg.Label("discovery"), func() {
 
-	gg.It("defaults match the Java provider", func() {
+	gg.It("defaults to port 3000, A records and no timeout", func() {
 		provider, err := NewDnsSeedCandidateProvider(DnsSeedCandidateProviderConfig{
 			Names:   []string{"seeds.example.com"},
 			Servers: []string{"127.0.0.1"},
@@ -51,13 +51,13 @@ var _ = gg.Describe("DnsSeedCandidateProvider", gg.Label("discovery"), func() {
 		dnsProvider := asDnsProvider(provider)
 		gm.Expect(dnsProvider.NeedsPeriodicRefresh()).To(gm.BeTrue())
 		gm.Expect(dnsProvider.SupportsDeadline()).To(gm.BeTrue())
-		gm.Expect(dnsProvider.timeout).To(gm.Equal(dns.DefaultTimeout))
+		gm.Expect(dnsProvider.timeout).To(gm.BeZero())
 		gm.Expect(dnsProvider.resolver.Config().Port).To(gm.Equal(dns.DefaultPort))
 		gm.Expect(dnsProvider.recordType).To(gm.Equal(DnsRecordTypeA))
 		gm.Expect(dnsProvider.tlsName).To(gm.Equal(""))
 	})
 
-	gg.It("zero Port and Timeout mean the Java numeric defaults", func() {
+	gg.It("treats zero Port and Timeout as unset", func() {
 		provider, err := NewDnsSeedCandidateProvider(DnsSeedCandidateProviderConfig{
 			Names: []string{"seeds.example.com"},
 		})
@@ -65,7 +65,17 @@ var _ = gg.Describe("DnsSeedCandidateProvider", gg.Label("discovery"), func() {
 
 		dnsProvider := asDnsProvider(provider)
 		gm.Expect(dnsProvider.resolver.Config().Port).To(gm.Equal(3000))
-		gm.Expect(dnsProvider.timeout).To(gm.Equal(80 * time.Millisecond))
+		gm.Expect(dnsProvider.timeout).To(gm.BeZero())
+	})
+
+	gg.It("defaults the timeout by execution mode and keeps a timeout the user set", func() {
+		provider := dnsTimeoutProvider(0)
+		gm.Expect(asDnsProvider(defaultDnsTimeout(provider, DiscoveryExecutionThread)).timeout).To(gm.Equal(2 * time.Second))
+		gm.Expect(asDnsProvider(defaultDnsTimeout(provider, DiscoveryExecutionTend)).timeout).To(gm.Equal(80 * time.Millisecond))
+		gm.Expect(asDnsProvider(provider).timeout).To(gm.BeZero())
+
+		configured := dnsTimeoutProvider(150 * time.Millisecond)
+		gm.Expect(defaultDnsTimeout(configured, DiscoveryExecutionTend)).To(gm.BeIdenticalTo(configured))
 	})
 
 	gg.It("constructs without probing system resolvers when Servers is empty", func() {
@@ -173,7 +183,43 @@ static:
 		gm.Expect(dnsProvider.recordType).To(gm.Equal(DnsRecordTypeA))
 		gm.Expect(cfg.Port).To(gm.Equal(dns.DefaultPort))
 		gm.Expect(dnsProvider.tlsName).To(gm.Equal(""))
-		gm.Expect(dnsProvider.timeout).To(gm.Equal(dns.DefaultTimeout))
+		gm.Expect(dnsProvider.timeout).To(gm.BeZero())
+	})
+
+	gg.It("applies the execution mode default when the dns block has no timeout_ms", func() {
+		tendPolicy := dnsPolicyFromYaml(`
+static:
+  client:
+    discovery:
+      provider: dns
+      execution_mode: tend
+      dns:
+        names:
+          - seeds.example.com
+        servers:
+          - 127.0.0.1
+`)
+		refresher, err := newSeedRefresher(tendPolicy, nil, func([]*Host) {})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gm.Expect(asDnsProvider(refresher.provider).timeout).To(gm.Equal(80 * time.Millisecond))
+		gm.Expect(asDnsProvider(tendPolicy.SeedProvider).timeout).To(gm.BeZero())
+
+		threadPolicy := dnsPolicyFromYaml(`
+static:
+  client:
+    discovery:
+      provider: dns
+      execution_mode: thread
+      refresh_timeout_ms: 1000
+      dns:
+        names:
+          - seeds.example.com
+        servers:
+          - 127.0.0.1
+`)
+		_, err = newSeedRefresher(threadPolicy, nil, func([]*Host) {})
+		gm.Expect(err).To(gm.HaveOccurred())
+		gm.Expect(err.Error()).To(gm.ContainSubstring("DNS seed provider timeout 2s must be less or equal to the discovery refresh timeout 1s"))
 	})
 
 	gg.It("invalidates the file for an invalid dns block", func() {
