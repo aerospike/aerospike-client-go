@@ -622,51 +622,56 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 		})
 	})
 
-	gg.Describe("provider hosts with a port outside 1-65535", func() {
+	gg.Describe("an invalid provider host", func() {
 
-		gg.It("are dropped with a warning at init and on every later refresh, keeping the order of the valid hosts", func() {
+		gg.DescribeTable("fails the refresh and names the index of the invalid host",
+			func(invalid *Host, reason string) {
+				provider := periodicDeadlineProvider([]*Host{NewHost("10.0.0.1", 3000), invalid})
+				refresher, _ := newTendRefresherOn(provider, SeedMergePolicyMerge, nil, 100*time.Millisecond)
+
+				discovered, err := refresher.refreshOnce(0)
+				gm.Expect(discovered).To(gm.BeNil())
+				gm.Expect(err).To(gm.MatchError("Seed candidate provider *aerospike.scriptedSeedProvider returned invalid host at index 1: " + reason))
+			},
+			gg.Entry("nil host", (*Host)(nil), "host is null"),
+			gg.Entry("empty name", NewHost("", 3000), "host :3000 has a null or empty name"),
+			gg.Entry("port 0", NewHost("10.0.0.2", 0), "host 10.0.0.2:0 has port 0 outside 1-65535"),
+			gg.Entry("port 65536", NewHost("10.0.0.2", 65536), "host 10.0.0.2:65536 has port 65536 outside 1-65535"),
+		)
+
+		gg.It("keeps the current seeds when a later refresh returns one", func() {
 			logs := captureWarnLogs()
-			zero := NewHost("10.0.0.1", 0)
-			lowest := NewHost("10.0.0.2", 1)
-			above := NewHost("10.0.0.3", 65536)
-			highest := NewHost("10.0.0.4", 65535)
-			negative := NewHost("10.0.0.5", -1)
-			provider := periodicDeadlineProvider([]*Host{zero, lowest, above, highest}, []*Host{above, highest, negative})
+			provider := periodicDeadlineProvider([]*Host{NewHost("10.0.0.1", 3000)}, []*Host{NewHost("10.0.0.2", 3000), NewHost("10.0.0.3", 0)})
 			refresher, recorder := newTendRefresherOn(provider, SeedMergePolicyReplace, nil, 100*time.Millisecond)
 
 			merged, err := refresher.start()
 			gm.Expect(err).ToNot(gm.HaveOccurred())
-			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"10.0.0.2:1", "10.0.0.4:65535"}))
+			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"10.0.0.1:3000"}))
 
 			refresher.tendTick(10)
 			gm.Expect(provider.calls.Load()).To(gm.Equal(int64(2)))
-			gm.Expect(recorder.count()).To(gm.Equal(1))
-			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal([]string{"10.0.0.4:65535"}))
-
-			prefix := "Seed candidate provider *aerospike.scriptedSeedProvider returned host "
+			gm.Expect(recorder.count()).To(gm.Equal(0))
 			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
-				prefix + "10.0.0.1 with port 0 outside 1-65535. Host dropped",
-				prefix + "10.0.0.3 with port 65536 outside 1-65535. Host dropped",
-				prefix + "10.0.0.3 with port 65536 outside 1-65535. Host dropped",
-				prefix + "10.0.0.5 with port -1 outside 1-65535. Host dropped",
+				"Seed refresh by provider *aerospike.scriptedSeedProvider failed; keeping the current seeds: Seed candidate provider *aerospike.scriptedSeedProvider returned invalid host at index 1: host 10.0.0.3:0 has port 0 outside 1-65535",
 			}))
 		})
 
-		gg.It("are dropped with a warning from the built-in static provider", func() {
-			logs := captureWarnLogs()
-			policy := NewClientPolicy()
-			policy.SeedProvider = NewStaticSeedCandidateProvider(NewHost("10.0.0.1", 65536), NewHost("10.0.0.2", 3000))
-			policy.SeedMergePolicy = SeedMergePolicyDiscoveryOnly
-			refresher, err := newSeedRefresher(policy, nil, func([]*Host) {})
-			gm.Expect(err).ToNot(gm.HaveOccurred())
-			gg.DeferCleanup(refresher.close)
+		gg.It("falls back to the configured seeds when the first refresh returns one", func() {
+			provider := periodicDeadlineProvider([]*Host{NewHost("10.0.0.2", 3000), NewHost("10.0.0.3", 65536)})
+			refresher, _ := newTendRefresherOn(provider, SeedMergePolicyDiscoveryOnly, []*Host{NewHost("seed-1.internal", 3000)}, 100*time.Millisecond)
 
-			merged, serr := refresher.start()
-			gm.Expect(serr).ToNot(gm.HaveOccurred())
-			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"10.0.0.2:3000"}))
-			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
-				"Seed candidate provider static returned host 10.0.0.1 with port 65536 outside 1-65535. Host dropped",
-			}))
+			merged, err := refresher.start()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"seed-1.internal:3000"}))
+		})
+
+		gg.It("is not reported for a configured seed returned unchanged, whatever its port", func() {
+			provider := periodicDeadlineProvider([]*Host{NewHost("seed-1.internal", 0), NewHost("10.0.0.2", 3000)})
+			refresher, _ := newTendRefresherOn(provider, SeedMergePolicyDiscoveryOnly, []*Host{NewHost("seed-1.internal", 0)}, 100*time.Millisecond)
+
+			merged, err := refresher.start()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"seed-1.internal:0", "10.0.0.2:3000"}))
 		})
 	})
 

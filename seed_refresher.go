@@ -15,6 +15,7 @@
 package aerospike
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -486,25 +487,39 @@ func (refresher *seedRefresher) refreshOnce(tendIteration int64) (discovered []*
 	if err != nil {
 		return nil, err
 	}
-	return refresher.copyValidHosts(result), nil
+	return refresher.copyProviderHosts(result)
 }
 
-// copyValidHosts copies hosts like copyHosts and drops, with a warning, every
-// host whose port is outside 1-65535.
-func (refresher *seedRefresher) copyValidHosts(hosts []*Host) []*Host {
-	valid := make([]*Host, 0, len(hosts))
-	for _, host := range hosts {
-		if host == nil {
-			continue
-		}
-		if !isValidPort(host.Port) {
-			logger.Logger.Warn("Seed candidate provider %s returned host %s with port %d outside 1-65535. Host dropped", refresher.providerName, host.Name, host.Port)
-			continue
+// copyProviderHosts copies hosts and fails on the first invalid one, naming
+// its index.
+func (refresher *seedRefresher) copyProviderHosts(hosts []*Host) ([]*Host, error) {
+	copied := make([]*Host, 0, len(hosts))
+	for index, host := range hosts {
+		if err := refresher.validateProviderHost(host); err != nil {
+			return nil, fmt.Errorf("Seed candidate provider %s returned invalid host at index %d: %v", refresher.providerName, index, err)
 		}
 		hostCopy := *host
-		valid = append(valid, &hostCopy)
+		copied = append(copied, &hostCopy)
 	}
-	return valid
+	return copied, nil
+}
+
+func (refresher *seedRefresher) validateProviderHost(host *Host) error {
+	if host == nil {
+		return errors.New("host is null")
+	}
+	for _, seed := range refresher.staticSeeds {
+		if seed.Name == host.Name && seed.Port == host.Port {
+			return nil
+		}
+	}
+	if host.Name == "" {
+		return fmt.Errorf("host %s has a null or empty name", host)
+	}
+	if !isValidPort(host.Port) {
+		return fmt.Errorf("host %s has port %d outside 1-65535", host, host.Port)
+	}
+	return nil
 }
 
 // merge combines the configured seeds with the discovered ones per the merge
