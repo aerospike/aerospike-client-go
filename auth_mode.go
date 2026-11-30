@@ -15,20 +15,30 @@
 package aerospike
 
 // AuthMode determines authentication mode.
+//
+// In FIPS 140-3 mode (crypto/fips140.Enabled() reports true, go1.24+), the client never runs bcrypt,
+// because it is not a FIPS-approved algorithm. FIPS-mode servers accept only PKI and EXTERNAL logins.
 type AuthMode int
 
 const (
 	// AuthModeInternal uses internal authentication only when user/password defined. Hashed password is stored
 	// on the server. Do not send clear password. This is the default.
+	//
+	// In FIPS 140-3 mode, a client configured with AuthModeInternal and a user or password fails at creation
+	// with SECURITY_SCHEME_NOT_SUPPORTED, since the password hash requires bcrypt.
 	AuthModeInternal AuthMode = iota
 
 	// AuthModeExternal uses external authentication (like LDAP) when user/password defined. Specific external authentication is
 	// configured on server.  If TLSConfig is defined, sends clear password on node login via TLS.
 	// Will return an error if TLSConfig is not defined.
+	//
+	// In FIPS 140-3 mode, the login sends only the user and the clear password; no bcrypt hash is computed or sent.
 	AuthModeExternal
 
 	// AuthModePKI allows authentication and authorization based on a certificate. No user name or
 	// password needs to be configured. Requires TLS and a client certificate.
 	// Requires server version 5.7.0+
+	//
+	// The login sends no credentials. In FIPS 140-3 mode, no bcrypt hash is computed either.
 	AuthModePKI
 )

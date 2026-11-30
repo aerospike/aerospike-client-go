@@ -176,7 +176,8 @@ jobs:
       id-token: write
     env:
       GODEBUG: fips140=only
-      GOFIPS140: latest
+      # v1.0.0 is the CMVP-certified Go Cryptographic Module.
+      GOFIPS140: v1.0.0
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
@@ -199,18 +200,113 @@ jobs:
           go mod vendor
       - name: Display Go version
         run: go version
-      - name: Set up Aerospike Database
+      # A custom config is needed because the action's TLS template sets tls-authenticate-client false,
+      # which rules out PKI. A features-file path keeps the feature-key-file name predictable.
+      - name: Write the features file
+        env:
+          FEATURES_CONF: ${{ secrets.FEATURES_CONF }}
+        run: printf '%s' "$FEATURES_CONF" > "$RUNNER_TEMP/features.conf"
+      - name: Set up Aerospike Database with TLS and security
+        id: aerospike
         uses: aerospike/shared-workflows/.github/actions/setup-aerospike-server@308f37e0cd5c7a6386a99ea7afc379d5a4ea9256 # v5.1.0
         with:
           server-tag: ${{ env.AEROSPIKE_VERSION }}
           num-nodes: 1
           enable-strong-consistency: false
-          features-content: ${{ secrets.FEATURES_CONF }}
+          enable-tls: true
+          enable-security: true
+          features-file: ${{ runner.temp }}/features.conf
+          config-content: |
+            service {
+                feature-key-file /etc/aerospike-custom/features.conf
+                cluster-name docker
+                proto-fd-max 15000
+            }
+
+            security {
+                enable-quotas true
+            }
+
+            logging {
+                console {
+                    context any info
+                }
+            }
+
+            network {
+                tls aerospike-tls {
+                    cert-file /etc/aerospike/tls/server.crt
+                    key-file  /etc/aerospike/tls/server.key
+                    ca-file   /etc/aerospike/tls/ca.crt
+                }
+                service {
+                    address any
+                    port 3000
+                    tls-port 4333
+                    tls-authenticate-client any
+                    tls-name aerospike-tls
+                }
+                heartbeat {
+                    mode mesh
+                    port 3002
+                }
+                fabric {
+                    port 3001
+                }
+            }
+
+            namespace test {
+                replication-factor 1
+                storage-engine memory {
+                    data-size 1G
+                }
+            }
           oidc-provider: ${{ vars.OIDC_PROVIDER }}
           oidc-audience: ${{ vars.OIDC_AUDIENCE }}
-      - name: Run the FIPS compliance spec
-        env: { GOPROXY: off, GOSUMDB: off, GOFLAGS: -mod=vendor }
-        run: go run -mod=vendor github.com/onsi/ginkgo/v2/ginkgo --focus=FIPS --fail-on-empty --no-color .
+      # INTERNAL auth is refused in FIPS mode, so the PKI user for the client certificate's CN
+      # is created by the admin user over the clear port, outside FIPS mode.
+      - name: Create the PKI user for the client certificate
+        env: { GOPROXY: off, GOSUMDB: off, GOFLAGS: -mod=vendor, GODEBUG: fips140=off }
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/internal/fipsci"
+          cat > "$GITHUB_WORKSPACE/internal/fipsci/main.go" <<'EOF'
+          package main
+
+          import (
+          	"log"
+
+          	as "github.com/aerospike/aerospike-client-go/v8"
+          )
+
+          func main() {
+          	policy := as.NewClientPolicy()
+          	policy.User = "admin"
+          	policy.Password = "admin"
+          	c, err := as.NewClientWithPolicyAndHost(policy, as.NewHost("127.0.0.1", 3000))
+          	if err != nil {
+          		log.Fatal(err)
+          	}
+          	defer c.Close()
+
+          	roles := []string{"read-write", "read-write-udf", "sys-admin", "user-admin", "data-admin"}
+          	if err := c.CreatePKIUser(nil, "Aerospike-Server-Test-Client", roles); err != nil {
+          		log.Fatal(err)
+          	}
+          	log.Println("created PKI user Aerospike-Server-Test-Client")
+          }
+          EOF
+          go run ./internal/fipsci
+          rm -rf "$GITHUB_WORKSPACE/internal/fipsci"
+      - name: Run the FIPS compliance spec with a PKI login
+        env:
+          GOPROXY: off
+          GOSUMDB: off
+          GOFLAGS: -mod=vendor
+          TLS_CERT_DIR: ${{ steps.aerospike.outputs.tls-cert-dir }}
+        run: |
+          go run -mod=vendor github.com/onsi/ginkgo/v2/ginkgo --focus=FIPS --fail-on-empty --no-color . -- \
+            -h 127.0.0.1 -p 4333 -A pki -node_tls_name aerospike-tls \
+            -root_ca "$TLS_CERT_DIR/ca.crt" -cert_file "$TLS_CERT_DIR/client.crt" -key_file "$TLS_CERT_DIR/client.key"
 
   merged_coverage:
     name: Final Coverage

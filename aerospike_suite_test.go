@@ -46,7 +46,7 @@ var (
 	port                 = flag.Int("p", 3000, "Aerospike server seed hostname or IP address port number.")
 	user                 = flag.String("U", "", "Username.")
 	password             = flag.String("P", "", "Password.")
-	authMode             = flag.String("A", "internal", "Authentication mode: internal | external")
+	authMode             = flag.String("A", "internal", "Authentication mode: internal | external | pki")
 	useReplicas          = flag.Bool("use-replicas", false, "Aerospike will use replicas as well as master partitions.")
 	debug                = flag.Bool("debug", false, "Will set the logging level to DEBUG.")
 	namespace            = flag.String("n", "test", "Namespace")
@@ -95,12 +95,14 @@ func initTestVars() {
 	}
 
 	*authMode = strings.ToLower(strings.TrimSpace(*authMode))
-	if *authMode != "internal" && *authMode != "external" {
-		log.Fatalln("Invalid auth mode: only `internal` and `external` values are accepted.")
-	}
-
-	if *authMode == "external" {
+	switch *authMode {
+	case "internal":
+	case "external":
 		clientPolicy.AuthMode = as.AuthModeExternal
+	case "pki":
+		clientPolicy.AuthMode = as.AuthModePKI
+	default:
+		log.Fatalln("Invalid auth mode: only `internal`, `external` and `pki` values are accepted.")
 	}
 
 	// setup TLS
