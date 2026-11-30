@@ -445,8 +445,12 @@ func (clstr *Cluster) tend() Error {
 		clstr.setPartitions(*partMap.Release())
 	}
 
-	if err := clstr.getPartitions().validate(); err != nil {
-		logger.Logger.Error("Error validating the cluster partition map after tend: %s", err.Error())
+	// Skip validate after Close has dropped the partition table; an in-flight
+	// waitTillStabilized tend can still reach here.
+	if !clstr.closed.Get() {
+		if err := clstr.getPartitions().validate(); err != nil {
+			logger.Logger.Error("Error validating the cluster partition map after tend: %s", err.Error())
+		}
 	}
 
 	// only log if node count is changed
@@ -1030,9 +1034,11 @@ func (clstr *Cluster) Close() {
 			node.Close()
 		}
 
-		// remove node references from the partition table
-		// to allow GC to work its magic. Leaks otherwise.
-		clstr.getPartitions().cleanup()
+		// Drop the partition table by replacing it. Do not mutate the live map
+		// in place: waitTillStabilized's tend is not joined here (joining would
+		// block NewCluster past ClientPolicy.Timeout on FailIfNotConnected) and
+		// may still be in partitionMap.validate(), which races cleanup().
+		clstr.partitionWriteMap.Set(make(partitionMap))
 	}
 }
 
