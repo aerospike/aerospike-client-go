@@ -64,9 +64,11 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 
 		done, err := tracker.isClusterComplete(clnt.Cluster(), &policy.BasePolicy)
 		if !recordset.IsActive() || done || err != nil {
-			errs = chainErrors(err, errs)
 			// Query is complete.
-			if errs != nil {
+			// The errors of the attempts that were retried are only reported if the
+			// query failed. Errors that can't be retried were already sent by the command.
+			if err != nil {
+				errs = chainErrors(err, errs)
 				tracker.partitionError()
 				recordset.sendError(errs)
 			}

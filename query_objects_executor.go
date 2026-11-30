@@ -23,7 +23,7 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
-func (clnt *Client) queryPartitionObjects(policy *QueryPolicy, tracker *partitionTracker, statement *Statement, rs *Recordset) Error {
+func (clnt *Client) queryPartitionObjects(policy *QueryPolicy, tracker *partitionTracker, statement *Statement, rs *Recordset) {
 	defer rs.signalEnd()
 
 	var filter *Expression
@@ -40,8 +40,9 @@ func (clnt *Client) queryPartitionObjects(policy *QueryPolicy, tracker *partitio
 		list, err := tracker.assignPartitionsToNodes(clnt.Cluster(), statement.Namespace)
 		if err != nil {
 			tracker.partitionError()
+			rs.sendError(err)
 			clnt.endPartitionCallMetrics(sampled, callStart, LatencyQuery, err)
-			return err
+			return
 		}
 
 		wg := new(sync.WaitGroup)
@@ -81,10 +82,11 @@ func (clnt *Client) queryPartitionObjects(policy *QueryPolicy, tracker *partitio
 		if !rs.IsActive() || done || err != nil {
 			if err != nil {
 				tracker.partitionError()
+				rs.sendError(err)
 			}
 			// Query is complete.
 			clnt.endPartitionCallMetrics(sampled, callStart, LatencyQuery, err)
-			return err
+			return
 		}
 
 		if policy.SleepBetweenRetries > 0 {
