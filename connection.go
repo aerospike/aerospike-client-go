@@ -454,11 +454,9 @@ func (ctn *Connection) login(policy *ClientPolicy, hashedPassword []byte, sessio
 					ctn.node.resetSessionInfo()
 				}
 
-				// retry via user/pass
-				if hashedPassword != nil {
-					command = newLoginCommand(ctn.dataBuffer)
-					err = command.login(policy, ctn, hashedPassword)
-				}
+				// retry via user/pass, or the certificate for PKI
+				command = newLoginCommand(ctn.dataBuffer)
+				err = command.login(policy, ctn, hashedPassword)
 			}
 		}
 
@@ -488,7 +486,7 @@ func (ctn *Connection) Login(policy *ClientPolicy) Error {
 		return nil
 	}
 
-	hashedPassword, err := hashPassword(policy.Password)
+	hashedPassword, err := loginCredential(policy)
 	if err != nil {
 		return err
 	}

@@ -156,7 +156,7 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 		}
 
 		newCluster.user = loadedPolicy.User
-		hashedPass, err := hashPassword(loadedPolicy.Password)
+		hashedPass, err := loginCredential(loadedPolicy)
 		if err != nil {
 			return nil, err
 		}
