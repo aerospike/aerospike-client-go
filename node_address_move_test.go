@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -154,6 +155,21 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 		policy := NewClientPolicy()
 		policy.Timeout = timeout
 		policy.TendInterval = interval
+		opened, err := NewClientWithPolicyAndHost(policy, NewHost(hostname, port))
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		client = opened
+		return opened
+	}
+
+	// connectAsUser opens a client like connectWith that logs in as a user on
+	// every new connection, with a LoginTimeout longer than the move bound.
+	connectAsUser := func(hostname string, port int, timeout, interval, loginTimeout time.Duration) *Client {
+		policy := NewClientPolicy()
+		policy.Timeout = timeout
+		policy.TendInterval = interval
+		policy.User = "reader"
+		policy.Password = "reader-password"
+		policy.LoginTimeout = loginTimeout
 		opened, err := NewClientWithPolicyAndHost(policy, NewHost(hostname, port))
 		gm.Expect(err).ToNot(gm.HaveOccurred())
 		client = opened
@@ -467,24 +483,45 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(old.moveAddress).To(gm.Equal(third.String()))
 		})
 
-		gg.It("bounds a silent address by half the tend interval", func() {
-			requireThird()
-			hostname := registerHostname("silent", first, second, third)
-			port := freePortOn(first, second, third)
-			live := startServer(first, port, nodeA)
-			const timeout = 6 * time.Second
-			opened := connectWith(hostname, port, timeout, 200*time.Millisecond)
+		gg.DescribeTable("bounds a hung candidate by the move bound",
+			func(name string, asUser bool, hang func(*stubNodeServer)) {
+				requireThird()
+				hostname := registerHostname(name, first, second, third)
+				port := freePortOn(first, second, third)
+				live := startServer(first, port, nodeA)
+				// Timeout and LoginTimeout are far above the move bound of
+				// half the tend interval, so only the move bound ends the try.
+				const longTimeout = 6 * time.Second
+				var opened *Client
+				if asUser {
+					opened = connectAsUser(hostname, port, longTimeout, 200*time.Millisecond, longTimeout)
+				} else {
+					opened = connectWith(hostname, port, longTimeout, 200*time.Millisecond)
+				}
 
-			startServer(second, port, nodeA).setSilent()
-			startServer(third, port, nodeA)
+				hung := startServer(second, port, nodeA)
+				hang(hung)
+				startServer(third, port, nodeA)
 
-			begin := time.Now()
-			live.close()
-			gm.Eventually(func() bool {
-				return nodeOnAddress(opened, nodeA, third)
-			}, 10*time.Second, 5*time.Millisecond).Should(gm.BeTrue())
-			gm.Expect(time.Since(begin)).To(gm.BeNumerically("<", timeout/2))
-		})
+				begin := time.Now()
+				live.close()
+				gm.Eventually(func() bool {
+					return nodeOnAddress(opened, nodeA, third)
+				}, 10*time.Second, 5*time.Millisecond).Should(gm.BeTrue())
+				gm.Expect(time.Since(begin)).To(gm.BeNumerically("<", longTimeout/2))
+
+				// Each try of the hung candidate ends at the move bound, not at
+				// Timeout or LoginTimeout.
+				moveTry := moveTimeout(opened.cluster.clientPolicy.Load())
+				gm.Eventually(hung.hangDurations, time.Second, 5*time.Millisecond).ShouldNot(gm.BeEmpty(), "the hung candidate was tried")
+				for _, held := range hung.hangDurations() {
+					gm.Expect(held).To(gm.BeNumerically("<", moveTry+300*time.Millisecond))
+				}
+			},
+			gg.Entry("when it never answers", "silent", false, (*stubNodeServer).setSilent),
+			gg.Entry("when it never answers the login", "silent-login", true, (*stubNodeServer).setSilent),
+			gg.Entry("when it hangs after the login", "silent-after-login", true, (*stubNodeServer).setSilentAfterLogin),
+		)
 
 		gg.It("does not move onto an address that answers as another node", func() {
 			hostname := registerHostname("other", first, second)
@@ -936,12 +973,14 @@ type stubNodeServer struct {
 	nodeName string
 	replicas string
 
-	mu          sync.Mutex
-	peers       string
-	conns       []net.Conn
-	silent      bool
-	accepts     int
-	firstAccept time.Time
+	mu               sync.Mutex
+	peers            string
+	conns            []net.Conn
+	silent           bool
+	silentAfterLogin bool
+	accepts          int
+	firstAccept      time.Time
+	hangs            []time.Duration
 }
 
 func newStubNodeServer(ip net.IP, port int, nodeName string) (*stubNodeServer, error) {
@@ -995,6 +1034,14 @@ func (server *stubNodeServer) setSilent() {
 	server.mu.Unlock()
 }
 
+// setSilentAfterLogin makes the server accept a login and then never answer,
+// like a node that hangs once the user is authenticated.
+func (server *stubNodeServer) setSilentAfterLogin() {
+	server.mu.Lock()
+	server.silentAfterLogin = true
+	server.mu.Unlock()
+}
+
 // answerNewConnectionsAs makes connections accepted from now on report
 // nodeName, while open connections keep the old name: two nodes behind one
 // address.
@@ -1040,15 +1087,34 @@ func (server *stubNodeServer) acceptStats() (int, time.Time) {
 	return server.accepts, server.firstAccept
 }
 
+// holdUntilClosed answers nothing more and records how long the client kept
+// the connection open.
+func (server *stubNodeServer) holdUntilClosed(conn net.Conn, accepted time.Time) {
+	_, _ = io.Copy(io.Discard, conn)
+	server.mu.Lock()
+	server.hangs = append(server.hangs, time.Since(accepted))
+	server.mu.Unlock()
+}
+
+// hangDurations returns how long the client held each connection the server
+// never answered.
+func (server *stubNodeServer) hangDurations() []time.Duration {
+	server.mu.Lock()
+	defer server.mu.Unlock()
+	return slices.Clone(server.hangs)
+}
+
 func (server *stubNodeServer) serveConnection(conn net.Conn) {
 	defer conn.Close()
+	accepted := time.Now()
 
 	server.mu.Lock()
 	silent := server.silent
+	silentAfterLogin := server.silentAfterLogin
 	nodeName := server.nodeName
 	server.mu.Unlock()
 	if silent {
-		_, _ = io.Copy(io.Discard, conn)
+		server.holdUntilClosed(conn, accepted)
 		return
 	}
 
@@ -1061,6 +1127,17 @@ func (server *stubNodeServer) serveConnection(conn net.Conn) {
 		body := make([]byte, header.Length())
 		if _, err := io.ReadFull(conn, body); err != nil {
 			return
+		}
+
+		if header.Type == uint8(_MSG_TYPE) {
+			if _, err := conn.Write(stubLoginReply()); err != nil {
+				return
+			}
+			if silentAfterLogin {
+				server.holdUntilClosed(conn, accepted)
+				return
+			}
+			continue
 		}
 
 		var message *types.Message
@@ -1080,6 +1157,17 @@ func (server *stubNodeServer) serveConnection(conn net.Conn) {
 			return
 		}
 	}
+}
+
+// stubLoginReply answers a login with SECURITY_NOT_ENABLED, which the client
+// accepts as a successful login without a session token.
+func stubLoginReply() []byte {
+	reply := make([]byte, _HEADER_SIZE)
+	reply[0] = byte(_MSG_VERSION)
+	reply[1] = byte(_MSG_TYPE)
+	reply[7] = byte(_HEADER_REMAINING)
+	reply[_RESULT_CODE] = byte(types.SECURITY_NOT_ENABLED)
+	return reply
 }
 
 func (server *stubNodeServer) info(request []byte, nodeName string) []byte {

@@ -750,7 +750,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		seedOnlyCluster: clientPolicy.SeedOnlyCluster,
 		lookupName:      node.lookupName,
 	}
-	if err := nv.validateAliasWithin(clstr, host, moveTimeout(clientPolicy)); err != nil {
+	if err := nv.validateAliasWithin(clstr, host, moveTimeout(clientPolicy), true); err != nil {
 		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.lookupName, err)
 		return
 	}
@@ -794,7 +794,7 @@ func nextMoveAddress(addresses []string, last, current string) string {
 	return ""
 }
 
-// moveTimeout bounds the dial and info requests of a move candidate so one
+// moveTimeout bounds the dial, login and info requests of a move candidate so one
 // candidate fits in a tend: min(Timeout/2, TendInterval/2).
 func moveTimeout(policy *ClientPolicy) time.Duration {
 	timeout := policy.Timeout / 2

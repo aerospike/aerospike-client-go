@@ -158,7 +158,7 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 	return resultErr
 }
 
-const staggerDelay = 100 * time.Millisecond
+const staggerDelay = 250 * time.Millisecond
 
 // staggerBound is min(Timeout/2, TendInterval), so no connect waits longer
 // than a single alias connect does.
@@ -284,14 +284,15 @@ func (ndv *nodeValidator) setAliases(host *Host) Error {
 }
 
 func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
-	return ndv.validateAliasWithin(cluster, alias, cluster.clientPolicy.Load().Timeout/2)
+	return ndv.validateAliasWithin(cluster, alias, cluster.clientPolicy.Load().Timeout/2, false)
 }
 
-// validateAliasWithin validates alias with timeout bounding the dial and the
-// info requests. Login keeps ClientPolicy.LoginTimeout.
-func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, timeout time.Duration) Error {
+// validateAliasWithin validates alias with timeout bounding the dial. With
+// boundLoginAndInfo, the same deadline also bounds the login and info requests.
+func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, timeout time.Duration, boundLoginAndInfo bool) Error {
 	clientPolicy := *cluster.clientPolicy.Load()
 	clientPolicy.Timeout = timeout
+	deadline := time.Now().Add(timeout)
 	dialed := alias
 
 	conn, err := NewConnection(&clientPolicy, alias)
@@ -299,6 +300,17 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 		return err
 	}
 	defer conn.Close()
+
+	if boundLoginAndInfo {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return newError(types.TIMEOUT, fmt.Sprintf("Validation of %s did not complete within %s", alias, timeout))
+		}
+		clientPolicy.LoginTimeout = remaining
+		if err := conn.SetTimeout(deadline, 0); err != nil {
+			return err
+		}
+	}
 
 	if clientPolicy.RequiresAuthentication() {
 		// need to authenticate
