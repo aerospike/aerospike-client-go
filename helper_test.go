@@ -17,6 +17,7 @@ package aerospike
 import (
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -390,6 +391,19 @@ func (capture *warnLogCapture) snapshot() []string {
 	capture.mu.Lock()
 	defer capture.mu.Unlock()
 	return append([]string(nil), capture.msgs...)
+}
+
+// linesNaming returns the captured lines that contain name, so lines logged by other clients still tending in the process are ignored.
+func (capture *warnLogCapture) linesNaming(name string) []string {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	var lines []string
+	for _, msg := range capture.msgs {
+		if strings.Contains(msg, name) {
+			lines = append(lines, msg)
+		}
+	}
+	return lines
 }
 
 // startLogCapture records client log lines until stop is called.

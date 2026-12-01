@@ -651,7 +651,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			refresher.tendTick(10)
 			gm.Expect(provider.calls.Load()).To(gm.Equal(int64(2)))
 			gm.Expect(recorder.count()).To(gm.Equal(0))
-			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
+			gm.Expect(logs.linesNaming(refresher.providerName)).To(gm.Equal([]string{
 				"Seed refresh by provider *aerospike.scriptedSeedProvider failed; keeping the current seeds: Seed candidate provider *aerospike.scriptedSeedProvider returned invalid host at index 1: host 10.0.0.3:0 has port 0 outside 1-65535",
 			}))
 		})
@@ -856,7 +856,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(recorder.count()).To(gm.Equal(1))
 			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal([]string{"late-1.internal:3000"}))
 			gm.Expect(refresher.overrunCount).To(gm.Equal(1))
-			gm.Expect(logs.snapshot()).To(gm.ConsistOf(gm.ContainSubstring("overruns: 1")))
+			gm.Expect(logs.linesNaming(refresher.providerName)).To(gm.ConsistOf(gm.ContainSubstring("overruns: 1")))
 		})
 
 		gg.It("keeps the current seeds when a refresh fails and overruns the deadline", func() {
@@ -900,7 +900,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			refresher.tendTick(40)
 			gm.Expect(provider.calls.Load()).To(gm.Equal(callsAtTrip))
 			gm.Expect(recorder.count()).To(gm.Equal(3))
-			gm.Expect(logs.snapshot()).To(gm.ConsistOf(
+			gm.Expect(logs.linesNaming(refresher.providerName)).To(gm.ConsistOf(
 				gm.ContainSubstring("overruns: 1"),
 				gm.ContainSubstring("overruns: 2"),
 				gm.ContainSubstring("overruns: 3"),
@@ -933,7 +933,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 
 			gm.Expect(serr).ToNot(gm.HaveOccurred())
 			gm.Expect(hostAddresses(merged)).To(gm.Equal([]string{"seed-1.internal:3000", "seed-2.internal:3000"}))
-			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
+			gm.Expect(logs.linesNaming(refresher.providerName)).To(gm.Equal([]string{
 				"Seed candidate provider *aerospike.scriptedSeedProvider failed: scripted refresh failure",
 			}))
 		})
@@ -948,7 +948,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(serr.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
 			gm.Expect(serr.Error()).To(gm.ContainSubstring("Seed candidate provider *aerospike.scriptedSeedProvider failed and no seed host is left (merge_policy discovery_only, configured seeds: 0)\n  scripted refresh failure"))
 			gm.Expect(errors.Is(serr, errScriptedRefresh)).To(gm.BeTrue())
-			gm.Expect(logs.snapshot()).To(gm.Equal([]string{
+			gm.Expect(logs.linesNaming(refresher.providerName)).To(gm.Equal([]string{
 				"Seed candidate provider *aerospike.scriptedSeedProvider failed: scripted refresh failure",
 			}))
 		})
