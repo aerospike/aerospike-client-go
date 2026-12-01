@@ -33,6 +33,9 @@ import (
 
 const _BUFF_ADJUST_INTERVAL = 5 * time.Second
 
+// pooled connections used more recently than this are not probed at checkout
+const _PEER_PROBE_MIN_IDLE = 10 * time.Millisecond
+
 var (
 	// DefaultBufferSize specifies the initial size of the connection buffer when it is created.
 	// If not big enough (as big as the average record), it will be reallocated to size again
@@ -76,6 +79,8 @@ type Connection struct {
 	// connection object
 	conn          net.Conn
 	totalReceived int64
+	// value of totalReceived once the current response is fully read; 0 if unknown
+	expectedReceived int64
 
 	// histogram to adjust the buff size to optimal value over time
 	buffHist             *histogram.Log2
@@ -98,10 +103,22 @@ type Connection struct {
 
 	closer sync.Once
 
+	// finds out at pool checkout if the peer closed the connection
+	peerProbe *socketProbe
+
 	// Used to track the last time the connection was used. This is used to determine
 	// if the connection is idle/timeout and should be closed.
 	salvageConnection bool
 }
+
+// peekOutcome is what a peek at a pooled connection's socket finds.
+type peekOutcome uint8
+
+const (
+	peekFoundNothing peekOutcome = iota
+	peekFoundBytes
+	peekFoundClosed
+)
 
 // makes sure that the connection is closed eventually, even if it is not consumed
 func connectionFinalizer(c *Connection) {
@@ -119,7 +136,7 @@ func errToAerospikeErr(conn *Connection, err error) (aerr Error) {
 	if terr, ok := err.(net.Error); ok {
 		if terr.Timeout() {
 			if conn != nil {
-			 	if conn.node != nil {
+				if conn.node != nil {
 					conn.node.stats.ConnectionsTimeoutErrors.IncrementAndGet()
 				}
 				if errors.Is(terr, os.ErrDeadlineExceeded) {
@@ -166,6 +183,7 @@ func newConnection(address string, timeout time.Duration) (*Connection, Error) {
 		return nil, errToAerospikeErr(nil, err)
 	}
 	newConn.conn = conn
+	newConn.peerProbe = newSocketProbe(conn)
 	newConn.limitReader = &io.LimitedReader{R: conn, N: 0}
 
 	// set timeout at the last possible moment
@@ -303,6 +321,25 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 // IsConnected returns true if the connection is not closed yet.
 func (ctn *Connection) IsConnected() bool {
 	return ctn.conn != nil
+}
+
+// usedWithin returns true if the connection was refreshed less than d ago.
+func (ctn *Connection) usedWithin(d time.Duration) bool {
+	return time.Now().Before(ctn.idleDeadline.Add(d - ctn.idleTimeout))
+}
+
+// closedByPeer returns true if the peer closed or reset the connection.
+// Unread bytes on a plain connection also count as closed.
+func (ctn *Connection) closedByPeer() bool {
+	switch ctn.peerProbe.peek() {
+	case peekFoundNothing:
+		return false
+	case peekFoundBytes:
+		// TLS records can arrive while the connection is idle
+		_, overTLS := ctn.conn.(*tls.Conn)
+		return !overTLS
+	}
+	return true
 }
 
 // updateDeadline sets connection timeout for both read and write operations.
@@ -498,6 +535,7 @@ func (ctn *Connection) willBeIdleIn(tendInterval time.Duration) bool {
 func (ctn *Connection) refresh() {
 	ctn.salvageConnection = false
 	ctn.totalReceived = 0
+	ctn.expectedReceived = 0
 	now := time.Now()
 	ctn.idleDeadline = now.Add(ctn.idleTimeout)
 	if ctn.inflater != nil {
