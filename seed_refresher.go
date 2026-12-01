@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -262,7 +263,7 @@ func (refresher *seedRefresher) refreshLoop() {
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			logger.Logger.Error("Seed refresh goroutine crashed and restarts: %v", recovered)
+			logger.Logger.Error("Seed refresh goroutine crashed and restarts: %v\n%s", recovered, debug.Stack())
 			refresher.loopWg.Add(1)
 			go refresher.refreshLoop()
 		}
