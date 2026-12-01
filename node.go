@@ -60,6 +60,9 @@ type Node struct {
 	// Cleared by a successful Refresh. Refresh and moveFailedNode never run
 	// concurrently for one node, so it needs no lock.
 	moveAddress string
+	// advertisedHosts is the host list the server last advertised for this
+	// node, before translation. Only accessed within cluster tend goroutine.
+	advertisedHosts string
 	// dialedHost is the address the node answered on when it was validated.
 	// It differs from host when load balancer detection replaced host.
 	dialedHost  *Host

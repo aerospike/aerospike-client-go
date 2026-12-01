@@ -16,7 +16,9 @@ package aerospike
 
 import (
 	"crypto/tls"
+	"fmt"
 	"sync/atomic"
+	"time"
 
 	gg "github.com/onsi/ginkgo/v2"
 	gm "github.com/onsi/gomega"
@@ -139,6 +141,25 @@ func (panickingViewObserver) OnClusterViewChanged(int64) {
 	panic("observer failure")
 }
 
+// nodeNameViewTranslator sends every advertised address of a node to that
+// node's fake server, and counts view change notifications.
+type nodeNameViewTranslator struct {
+	servers       map[string]*Host
+	notifications atomic.Int64
+}
+
+func (translator *nodeNameViewTranslator) Translate(advertised Endpoint) (Host, bool) {
+	server, known := translator.servers[advertised.NodeName]
+	if !known {
+		return Host{}, false
+	}
+	return *server, true
+}
+
+func (translator *nodeNameViewTranslator) OnClusterViewChanged(int64) {
+	translator.notifications.Add(1)
+}
+
 var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), func() {
 
 	newClusterWithNodes := func(observer ClusterViewChangeObserver, nodes ...*Node) *Cluster {
@@ -168,6 +189,48 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		cluster.notifyClusterViewChanged()
 		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(2)))
 		gm.Expect(observer.lastViewCount.Load()).To(gm.Equal(int64(2)))
+	})
+
+	gg.It("fires when a node's advertised address changes but the client still reaches it the same way", func() {
+		const nameA, nameB = "BB9A000000000001", "BB9B000000000001"
+		serverA, err := newFakeInfoServer()
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(serverA.close)
+		serverB, err := newFakeInfoServer()
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(serverB.close)
+
+		advertise := func(generation int, advertisedB string) {
+			serverA.setReply("peers-clear-std", fmt.Sprintf("%d,3000,[[%s,,[%s]]]", generation, nameB, advertisedB))
+			serverB.setReply("peers-clear-std", fmt.Sprintf("%d,3000,[[%s,,[10.0.0.1:3000]]]", generation, nameA))
+			for _, server := range []*fakeInfoServer{serverA, serverB} {
+				server.setReply("peers-generation", fmt.Sprint(generation))
+			}
+		}
+		for name, server := range map[string]*fakeInfoServer{nameA: serverA, nameB: serverB} {
+			server.setReply("node", name)
+			server.setReply("replicas", stubReplicas(false))
+		}
+		advertise(1, "10.0.0.2:3000")
+
+		translator := &nodeNameViewTranslator{servers: map[string]*Host{nameA: serverA.host(), nameB: serverB.host()}}
+		policy := discoveryPluginPolicy(nil, translator)
+		policy.TendInterval = 50 * time.Millisecond
+		policy.Timeout = time.Second
+		client, err := NewClientWithPolicyAndHost(policy, serverA.host())
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(client.Close)
+
+		gm.Eventually(func() int { return len(client.GetNodes()) }, "2s", "10ms").Should(gm.Equal(2))
+		gm.Consistently(translator.notifications.Load, "300ms", "20ms").Should(gm.BeZero())
+
+		advertise(2, "10.0.0.2:3000")
+		gm.Consistently(translator.notifications.Load, "300ms", "20ms").Should(gm.BeZero(), "fired on a peers generation that left every advertised address unchanged")
+
+		advertise(3, "10.0.0.22:3000")
+		gm.Eventually(translator.notifications.Load, "2s", "10ms").Should(gm.Equal(int64(1)))
+		gm.Consistently(translator.notifications.Load, "300ms", "20ms").Should(gm.Equal(int64(1)))
+		gm.Expect(nodeNamed(client, nameB).host).To(gm.Equal(serverB.host()))
 	})
 
 	gg.It("survives a panicking observer", func() {

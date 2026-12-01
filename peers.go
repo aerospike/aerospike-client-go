@@ -105,4 +105,7 @@ type peer struct {
 	validated   *nodeValidator
 	// translated holds the hosts the address translator changed from what the server advertised.
 	translated map[*Host]bool
+	// advertised is the host list as the server advertised it, before
+	// translation. Set only when the translator observes view changes.
+	advertised string
 }

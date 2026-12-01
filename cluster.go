@@ -78,8 +78,9 @@ type Cluster struct {
 
 	// Cluster view snapshot for change notification.
 	// Only accessed within cluster tend goroutine.
-	viewChangeCount int64
-	lastClusterView map[string]Host
+	viewChangeCount   int64
+	lastClusterView   map[string]Host
+	advertisedChanged bool
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
 	totalTimeoutExceededCount iatomic.Int // number of times the commands on this cluster were exceeded the specified total timeout
@@ -480,6 +481,7 @@ func (clstr *Cluster) tend() Error {
 
 	clstr.aggregateNodeStats(clstr.GetNodes())
 
+	clstr.trackAdvertisedHosts(candidates)
 	clstr.notifyClusterViewChanged()
 
 	clstr.seedRefresher.tendTick(clstr.tendCount)
@@ -686,12 +688,34 @@ func (clstr *Cluster) warnAddressCollision(nodeName, otherNodeName string, host 
 	logger.Logger.Warn("%s", newTranslationCollision(clstr.translatorName, nodeName, []sharedAddress{{host: host, owner: otherNodeName}}, nil))
 }
 
-// notifyClusterViewChanged tells the translator's observer when the node set
-// or any node address changed since the previous tend.
+// trackAdvertisedHosts records the host list each known node's peers entry
+// advertised, and marks the view changed when one differs from the last
+// recorded list. A node seen for the first time is recorded without a change.
+func (clstr *Cluster) trackAdvertisedHosts(candidates []*peer) {
+	for _, candidate := range candidates {
+		if candidate.advertised == "" {
+			continue
+		}
+		node := clstr.nodesMap.Get(candidate.nodeName)
+		if node == nil {
+			continue
+		}
+		if node.advertisedHosts != "" && node.advertisedHosts != candidate.advertised {
+			clstr.advertisedChanged = true
+		}
+		node.advertisedHosts = candidate.advertised
+	}
+}
+
+// notifyClusterViewChanged tells the translator's observer when the node set,
+// any node address, or any advertised address changed since the previous tend.
 func (clstr *Cluster) notifyClusterViewChanged() {
 	if clstr.viewChangeObserver == nil {
 		return
 	}
+
+	advertisedChanged := clstr.advertisedChanged
+	clstr.advertisedChanged = false
 
 	liveNodes := clstr.GetNodes()
 	currentView := make(map[string]Host, len(liveNodes))
@@ -703,7 +727,7 @@ func (clstr *Cluster) notifyClusterViewChanged() {
 		clstr.lastClusterView = currentView
 		return
 	}
-	if maps.Equal(clstr.lastClusterView, currentView) {
+	if !advertisedChanged && maps.Equal(clstr.lastClusterView, currentView) {
 		return
 	}
 
