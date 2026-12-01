@@ -1,5 +1,28 @@
 # Change History
 
+## November 30 2026: v8.10.0
+
+- Fixes
+  - [CLIENT-6025] Fixed where batch writes marked records as in doubt when nothing was written.
+  - [CLIENT-6017] Fixed where object Query/Scan hung when a second error was sent on the Errors() channel.
+  - [CLIENT-6016] Fixed where object Query/Scan APIs dropped the executor's final error (max retries or timeout) and returned partial results with no error.
+  - [CLIENT-6015] Fixed where Query reported errors from retried attempts even when a later retry completed every partition.
+  - [CLIENT-6010] Fixed where a panic during command encoding leaked a pooled connection.
+  - [CLIENT-6007] Fixed where a query returned a bogus empty record and stalled until SocketTimeout on a PARTITION_UNAVAILABLE reply without PARTITION_DONE.
+  - [CLIENT-5896] Fixed where connections the server closed or reset while pooled were handed to commands and used up retries.
+  - [CLIENT-5872] Fixed where BatchGetComplex ignored a row's BatchReadPolicy when the row was the only one sent to its node.
+  - [CLIENT-5863] Fixed where uint64 values and unencodable bin values panicked in Put, NewBin, keys, filters and CDT ops; they now return an error.
+  - [CLIENT-5833] Fixed where the circuit breaker never tripped because validateErrorCount() reset the node error count on every command.
+  - [CLIENT-5774] Fixed where NewClientWithPolicyAndHost leaked node connections when the initial cluster tend timed out.
+  - [CLIENT-5768] Fixed where a hung socket close stalled cluster tend and the connection pool.
+  - [CLIENT-5762] Fixed where Client.Stats() error, retry and recovered-connection counters stayed at 0 when metrics were disabled.
+  - [CLIENT-5703] Reject invalid selectByPath / modifyByPath flags on the expression path.
+  - [CLIENT-5587] Fixed where salvageConn corrupted a pooled connection, causing silent wrong reads.
+  - [CLIENT-5514] Fixed where a connection buffer was returned to the shared pool while still in use when UseCompression was enabled.
+
+- Improvements
+  - [CLIENT-5591] Added FIPS validation to the CI build.
+
 ## September 21 2026: v8.9.0
 
 - Notes
