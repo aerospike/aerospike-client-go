@@ -286,6 +286,21 @@ func (clstr *Cluster) closeTranslatorWhenUnused() {
 	}
 }
 
+// constructing reports whether the tend goroutine started by client
+// construction is still running.
+func (clstr *Cluster) constructing() bool {
+	constructionTendDone := clstr.constructionTendDone
+	if constructionTendDone == nil {
+		return false
+	}
+	select {
+	case <-constructionTendDone:
+		return false
+	default:
+		return true
+	}
+}
+
 func (clstr *Cluster) closeTranslator() {
 	if clstr.translatorClosed.CompareAndToggle(false) {
 		closeAddressTranslator(clstr.addressTranslator)
@@ -384,6 +399,7 @@ func (clstr *Cluster) tend() Error {
 			// Count this tend and run tend-mode discovery so a provider can
 			// refresh while the cluster stays empty. Thread-mode tendTick is a
 			// no-op, urgent already woke the loop.
+			clstr.notifyClusterViewChanged()
 			clstr.tendCount++
 			clstr.seedRefresher.tendTick(clstr.tendCount)
 			return err
@@ -715,6 +731,7 @@ func (clstr *Cluster) trackAdvertisedHosts(candidates []*peer) {
 
 // notifyClusterViewChanged tells the translator's observer when the node set,
 // any node address, or any advertised address changed since the previous tend.
+// The view the client has when construction ends is not reported.
 func (clstr *Cluster) notifyClusterViewChanged() {
 	if clstr.viewChangeObserver == nil {
 		return
@@ -729,7 +746,7 @@ func (clstr *Cluster) notifyClusterViewChanged() {
 		currentView[liveNode.name] = *liveNode.host
 	}
 
-	if clstr.lastClusterView == nil {
+	if clstr.lastClusterView == nil || clstr.constructing() {
 		clstr.lastClusterView = currentView
 		return
 	}

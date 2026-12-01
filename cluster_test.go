@@ -233,6 +233,31 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		gm.Expect(nodeNamed(client, nameB).host).To(gm.Equal(serverB.host()))
 	})
 
+	gg.It("fires once when a client that started with no reachable seed first finds a node", func() {
+		const nameA = "BB9A000000000001"
+		serverA, err := newFakeInfoServer()
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(serverA.close)
+		serverA.setReply("node", nameA)
+		serverA.setReply("replicas", stubReplicas(false))
+		serverA.setReply("peers-clear-std", "1,3000,[]")
+
+		translator := &nodeNameViewTranslator{servers: map[string]*Host{nameA: serverA.host()}}
+		policy := discoveryPluginPolicy(nil, translator)
+		policy.TendInterval = 50 * time.Millisecond
+		client, _ := NewClientWithPolicyAndHost(policy, NewHost("127.0.0.1", 1))
+		gm.Expect(client).ToNot(gm.BeNil())
+		gg.DeferCleanup(client.Close)
+		gm.Expect(client.GetNodes()).To(gm.BeEmpty())
+		gm.Consistently(translator.notifications.Load, "300ms", "20ms").Should(gm.BeZero(), "fired while the cluster stayed empty")
+
+		client.Cluster().AddSeeds([]*Host{serverA.host()})
+
+		gm.Eventually(func() int { return len(client.GetNodes()) }, "2s", "10ms").Should(gm.Equal(1))
+		gm.Eventually(translator.notifications.Load, "2s", "10ms").Should(gm.Equal(int64(1)), "no notification for the first node found after an empty start")
+		gm.Consistently(translator.notifications.Load, "300ms", "20ms").Should(gm.Equal(int64(1)))
+	})
+
 	gg.It("survives a panicking observer", func() {
 		cluster := newClusterWithNodes(panickingViewObserver{}, &Node{name: "A", host: NewHost("10.0.0.1", 3000)})
 
