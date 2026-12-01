@@ -562,6 +562,35 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(liveB.failures.Get()).To(gm.Equal(0))
 		})
 
+		gg.It("does not move two nodes onto one address in the same tend", func() {
+			requireThird()
+			hostA := registerHostname("shared-a", first, second)
+			hostB := registerHostname("shared-b", third, second)
+			port := freePortOn(first, second, third)
+			a1 := startServer(first, port, nodeA)
+			b1 := startServer(third, port, nodeB)
+			a1.setPeers("1,3000,[[" + nodeB + ",,[" + hostB + ":" + strconv.Itoa(port) + "]]]")
+			b1.setPeers("1,3000,[[" + nodeA + ",,[" + hostA + ":" + strconv.Itoa(port) + "]]]")
+			opened := connectWith(hostA, port, 500*time.Millisecond, time.Hour)
+			gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
+			gm.Expect(opened.GetNodes()[0].name).To(gm.Equal(nodeA), "node A must move first in a tend")
+
+			// One load balancer address answers as A to A's move, then as B to B's.
+			balancer := startServer(second, port, nodeA)
+			balancer.answerNodeInTurn(nodeA, nodeB)
+			a1.close()
+			b1.close()
+
+			for tend := 1; tend <= moveFailedTends+1 && !nodeOnAddress(opened, nodeA, second); tend++ {
+				_ = opened.cluster.tend()
+			}
+			gm.Expect(nodeOnAddress(opened, nodeA, second)).To(gm.BeTrue(), "node A never moved")
+			gm.Expect(nodeOnAddress(opened, nodeB, second)).To(gm.BeFalse(), "node B moved onto the address node A took in the same tend")
+			failingB := nodeNamed(opened, nodeB)
+			gm.Expect(failingB).ToNot(gm.BeNil(), "node B left the cluster")
+			gm.Expect(failingB.moveAddress).To(gm.Equal(second.String()), "node B did not try the address node A took in the same tend")
+		})
+
 		gg.It("does not move a node advertised by its hostname through the peer path sooner", func() {
 			// The failing node must not be on loopback: peerExists keeps a
 			// localhost node without looking at the peer hosts.
@@ -981,6 +1010,7 @@ type stubNodeServer struct {
 	accepts          int
 	firstAccept      time.Time
 	hangs            []time.Duration
+	nodeTurns        []string
 }
 
 func newStubNodeServer(ip net.IP, port int, nodeName string) (*stubNodeServer, error) {
@@ -1048,6 +1078,14 @@ func (server *stubNodeServer) setSilentAfterLogin() {
 func (server *stubNodeServer) answerNewConnectionsAs(nodeName string) {
 	server.mu.Lock()
 	server.nodeName = nodeName
+	server.mu.Unlock()
+}
+
+// answerNodeInTurn makes the next node requests report names in order, then
+// the server's own name again: several nodes behind one load balancer address.
+func (server *stubNodeServer) answerNodeInTurn(names ...string) {
+	server.mu.Lock()
+	server.nodeTurns = names
 	server.mu.Unlock()
 }
 
@@ -1180,6 +1218,14 @@ func (server *stubNodeServer) info(request []byte, nodeName string) []byte {
 	for _, command := range strings.Split(strings.TrimSpace(string(request)), "\n") {
 		if command == "" {
 			continue
+		}
+		if command == "node" {
+			server.mu.Lock()
+			if len(server.nodeTurns) > 0 {
+				nodeName = server.nodeTurns[0]
+				server.nodeTurns = server.nodeTurns[1:]
+			}
+			server.mu.Unlock()
 		}
 
 		if value, ok := server.infoValue(command, peers, replicas, nodeName); ok {

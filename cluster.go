@@ -19,6 +19,7 @@ import (
 	"maps"
 	"net"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -675,7 +676,12 @@ func otherPeerNamedOtherwise(list []*peer, self *peer, name string) *peer {
 // failing node does not block a newcomer or a move. The node named
 // skipNodeName is ignored.
 func (clstr *Cluster) healthyNodeAt(host *Host, skipNodeName string) *Node {
-	for _, node := range clstr.GetNodes() {
+	return healthyNodeAmong(clstr.GetNodes(), host, skipNodeName)
+}
+
+// healthyNodeAmong is healthyNodeAt over the given nodes.
+func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string) *Node {
+	for _, node := range nodes {
 		if node.name != skipNodeName && node.active.Get() && node.failures.Get() == 0 &&
 			(sameAddress(node.host, host) || (node.dialedHost != nil && sameAddress(node.dialedHost, host))) {
 			return node
@@ -782,7 +788,13 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, node.lookupName, nv.name, node.name)
 		return
 	}
-	if owner := clstr.healthyNodeAt(nv.primaryHost, node.name); owner != nil {
+	// Moves run before peers are parsed, so the nodes added so far this tend
+	// are earlier moves.
+	owner := clstr.healthyNodeAt(nv.primaryHost, node.name)
+	if owner == nil {
+		owner = healthyNodeAmong(slices.Collect(maps.Values(peers.nodes())), nv.primaryHost, node.name)
+	}
+	if owner != nil {
 		clstr.warnAddressCollision(node.name, owner.name, nv.primaryHost)
 		return
 	}
