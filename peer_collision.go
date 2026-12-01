@@ -52,7 +52,7 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 			continue
 		}
 
-		if owner := clstr.healthyNodeAt(nv.dialedHost, p.nodeName); owner != nil {
+		if owner := clstr.healthyNodeThisTend(ps, nv.dialedHost, p.nodeName); owner != nil {
 			shared = append(shared, sharedAddress{host: host, owner: owner.name})
 			notTried = p.hosts[i+1:]
 			collided = true
@@ -80,7 +80,7 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 
 // sharedOwner names the node that already serves host, or "" if host is free.
 func (clstr *Cluster) sharedOwner(ps *peers, p *peer, host *Host) string {
-	if node := clstr.healthyNodeAt(host, p.nodeName); node != nil {
+	if node := clstr.healthyNodeThisTend(ps, host, p.nodeName); node != nil {
 		return node.name
 	}
 

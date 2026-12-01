@@ -695,6 +695,15 @@ func (clstr *Cluster) healthyNodeAt(host *Host, skipNodeName string) *Node {
 	return healthyNodeAmong(clstr.GetNodes(), host, skipNodeName)
 }
 
+// healthyNodeThisTend is healthyNodeAt over the cluster and the nodes added so
+// far this tend.
+func (clstr *Cluster) healthyNodeThisTend(ps *peers, host *Host, skipNodeName string) *Node {
+	if node := clstr.healthyNodeAt(host, skipNodeName); node != nil {
+		return node
+	}
+	return healthyNodeAmong(slices.Collect(maps.Values(ps.nodes())), host, skipNodeName)
+}
+
 // healthyNodeAmong is healthyNodeAt over the given nodes.
 func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string) *Node {
 	for _, node := range nodes {
@@ -807,10 +816,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	}
 	// Moves run before peers are parsed, so the nodes added so far this tend
 	// are earlier moves.
-	owner := clstr.healthyNodeAt(nv.primaryHost, node.name)
-	if owner == nil {
-		owner = healthyNodeAmong(slices.Collect(maps.Values(peers.nodes())), nv.primaryHost, node.name)
-	}
+	owner := clstr.healthyNodeThisTend(peers, nv.primaryHost, node.name)
 	if owner != nil {
 		clstr.warnAddressCollision(node.name, owner.name, nv.primaryHost)
 		return

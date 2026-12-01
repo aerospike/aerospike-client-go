@@ -591,6 +591,52 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(failingB.moveAddress).To(gm.Equal(second.String()), "node B did not try the address node A took in the same tend")
 		})
 
+		gg.DescribeTable("does not add a new peer on an address a node moved to in the same tend",
+			func(listedByHostname bool) {
+				requireThird()
+				hostA := registerHostname("moved-a", first, second)
+				port := freePortOn(first, second, third)
+				a1 := startServer(first, port, nodeA)
+				b := startServer(third, port, nodeB)
+				a1.setPeers("1,3000,[[" + nodeB + ",,[" + third.String() + ":" + strconv.Itoa(port) + "]]]")
+				b.setPeers("1,3000,[[" + nodeA + ",,[" + hostA + ":" + strconv.Itoa(port) + "]]]")
+				opened := connectWith(hostA, port, 500*time.Millisecond, time.Hour)
+				gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
+				old := nodeNamed(opened, nodeA)
+
+				a1.close()
+				failTends(opened, old, 1, moveFailedTends-1)
+
+				// One load balancer address answers as A to A's move, then as the
+				// new peer C that B starts listing in the same tend.
+				balancer := startServer(second, port, nodeA)
+				balancer.answerNodeInTurn(nodeA, nodeC)
+				// C also serves on another port. A listed address is skipped before
+				// connecting, so C is added on its next one. A hostname only shows
+				// the shared address after connecting, which stops C.
+				portC := freePortOn(first)
+				startServer(first, portC, nodeC)
+				hostC := second.String()
+				if listedByHostname {
+					hostC = registerHostname("peer-c", second)
+				}
+				b.setPeers("2,3000,[[" + nodeA + ",,[" + hostA + ":" + strconv.Itoa(port) + "]],[" +
+					nodeC + ",,[" + hostC + ":" + strconv.Itoa(port) + "," + first.String() + ":" + strconv.Itoa(portC) + "]]]")
+				_ = opened.cluster.tend()
+
+				gm.Expect(nodeOnAddress(opened, nodeA, second)).To(gm.BeTrue(), "node A did not move")
+				nodeCNow := nodeNamed(opened, nodeC)
+				if listedByHostname {
+					gm.Expect(nodeCNow).To(gm.BeNil(), "new peer C was not stopped at the address node A moved to")
+				} else {
+					gm.Expect(nodeCNow).ToNot(gm.BeNil(), "new peer C did not skip the address node A moved to")
+					gm.Expect(nodeCNow.host.String()).To(gm.Equal(NewHost(first.String(), portC).String()), "new peer C did not skip the address node A moved to")
+				}
+			},
+			gg.Entry("when the peer lists the address", false),
+			gg.Entry("when the peer lists a hostname that resolves to the address", true),
+		)
+
 		gg.It("does not move a node advertised by its hostname through the peer path sooner", func() {
 			// The failing node must not be on loopback: peerExists keeps a
 			// localhost node without looking at the peer hosts.
