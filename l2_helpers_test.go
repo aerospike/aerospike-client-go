@@ -79,6 +79,18 @@ func (l2EmptyTranslator) Translate(as.Endpoint) (as.Host, bool) {
 	return as.Host{}, false
 }
 
+// l2NodeOnlyTranslator keeps the advertised address of one node and maps no other.
+type l2NodeOnlyTranslator struct {
+	nodeName string
+}
+
+func (translator l2NodeOnlyTranslator) Translate(endpoint as.Endpoint) (as.Host, bool) {
+	if endpoint.NodeName != translator.nodeName {
+		return as.Host{}, false
+	}
+	return as.Host{Name: endpoint.Host, Port: endpoint.Port}, true
+}
+
 // l2LogCapture records every client log line and prints it unless -debug already does.
 type l2LogCapture struct {
 	forward interface{ Printf(string, ...any) }

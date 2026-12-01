@@ -152,18 +152,31 @@ func TestL2StrictMissCreatesNoNode(t *testing.T) {
 	assertL2MappedKeysWork(t, client, want)
 }
 
-func TestL2StrictEmptyIpMapDropsPeers(t *testing.T) {
+// The seed's own advertised address has no mapping, so no seed is usable and
+// init fails with the miss.
+func TestL2StrictEmptyIpMapRejectsSeed(t *testing.T) {
+	host, nodes := l2Topology(t)
+	seed := nodes[0]
 	policy := l2Policy()
 	policy.IpMap = map[string]string{}
 	policy.TranslationOnMiss = as.TranslationMissStrict
-	assertL2StrictMissDropsPeers(t, policy, "static-map")
+	client, initErr := as.NewClientWithPolicyAndHost(policy, as.NewHost(host, seed.port))
+	if initErr == nil {
+		client.Close()
+		t.Fatalf("client seeded at %s started with nodes %v, want init to fail", seed.name, client.GetNodeNames())
+	}
+	if !initErr.Matches(types.TRANSLATION_MISS) {
+		t.Fatalf("unmapped seed failed with %v, want TRANSLATION_MISS", initErr)
+	}
+	assertL2MissMessage(t, initErr.Error(), seed, "static-map")
 }
 
-func TestL2StrictEmptyCustomTranslatorDropsPeers(t *testing.T) {
+func TestL2StrictSeedOnlyTranslatorDropsPeers(t *testing.T) {
+	_, nodes := l2Topology(t)
 	policy := l2Policy()
-	policy.AddressTranslator = l2EmptyTranslator{}
+	policy.AddressTranslator = l2NodeOnlyTranslator{nodeName: nodes[0].name}
 	policy.TranslationOnMiss = as.TranslationMissStrict
-	assertL2StrictMissDropsPeers(t, policy, fmt.Sprintf("%T", l2EmptyTranslator{}))
+	assertL2StrictMissDropsPeers(t, policy, fmt.Sprintf("%T", l2NodeOnlyTranslator{}))
 }
 
 // In tend mode the provider runs only on its refresh interval, so the client

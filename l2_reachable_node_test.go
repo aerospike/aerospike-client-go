@@ -88,18 +88,35 @@ func TestL2ReachableAlternateEmptyCustomPassThroughJoins(t *testing.T) {
 	assertL2ReachableAlternateJoins(t, policy, true)
 }
 
-func TestL2ReachableAlternateEmptyIpMapStrictDropsPeer(t *testing.T) {
+func TestL2ReachableAlternateEmptyIpMapStrictRejectsSeed(t *testing.T) {
+	host, nodes := l2ReachableTopology(t)
+	seed := l2ReachableWithAlternate(t, host, nodes)[0]
+	endpoint := l2Alternate(t, host, seed)
 	policy := l2ReachableAlternatePolicy()
 	policy.IpMap = map[string]string{}
 	policy.TranslationOnMiss = as.TranslationMissStrict
-	assertL2ReachableAlternateMisses(t, policy, "static-map")
+	client, initErr := as.NewClientWithPolicyAndHost(policy, as.NewHost(host, seed.port))
+	if initErr == nil {
+		client.Close()
+		t.Fatalf("client seeded at %s started with nodes %v, want init to fail", seed.name, client.GetNodeNames())
+	}
+	if !initErr.Matches(types.TRANSLATION_MISS) {
+		t.Fatalf("unmapped seed failed with %v, want TRANSLATION_MISS", initErr)
+	}
+	for _, part := range []string{seed.name, endpoint, "alternate", "static-map", "pass_through"} {
+		if !strings.Contains(initErr.Error(), part) {
+			t.Fatalf("%q not in init error: %s", part, initErr)
+		}
+	}
 }
 
-func TestL2ReachableAlternateEmptyCustomStrictDropsPeer(t *testing.T) {
+func TestL2ReachableAlternateSeedOnlyCustomStrictDropsPeer(t *testing.T) {
+	host, nodes := l2ReachableTopology(t)
+	seed := l2ReachableWithAlternate(t, host, nodes)[0]
 	policy := l2ReachableAlternatePolicy()
-	policy.AddressTranslator = l2EmptyTranslator{}
+	policy.AddressTranslator = l2NodeOnlyTranslator{nodeName: seed.name}
 	policy.TranslationOnMiss = as.TranslationMissStrict
-	assertL2ReachableAlternateMisses(t, policy, fmt.Sprintf("%T", l2EmptyTranslator{}))
+	assertL2ReachableAlternateMisses(t, policy, fmt.Sprintf("%T", l2NodeOnlyTranslator{}))
 }
 
 func TestL2ReachableAlternateSeedWithoutAlternateFailsInit(t *testing.T) {
