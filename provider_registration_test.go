@@ -16,7 +16,10 @@ package aerospike
 
 import (
 	"maps"
+	"os"
+	"path/filepath"
 	"sync/atomic"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -345,6 +348,62 @@ static:
 		config.initConfig()
 		expectFileDropped(config, policy)
 	})
+
+	gg.DescribeTable("closes the seed provider it built when the translator factory then fails, and builds the client without the file",
+		func(translatorFactory AddressTranslatorFactory, failure, cause string) {
+			server, err := newFakeInfoServer()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gg.DeferCleanup(server.close)
+
+			configPath := filepath.Join(gg.GinkgoT().TempDir(), "client.yaml")
+			gm.Expect(os.WriteFile(configPath, []byte(`
+version: 1.2.0
+static:
+  client:
+    max_connections_per_node: 77
+    discovery:
+      provider: consul
+    translation:
+      provider: nat-table
+`), 0o600)).To(gm.Succeed())
+			originalConfigURL := AEROSPIKE_CLIENT_CONFIG_URL
+			AEROSPIKE_CLIENT_CONFIG_URL = configPath
+			gg.DeferCleanup(func() { AEROSPIKE_CLIENT_CONFIG_URL = originalConfigURL })
+
+			provider := &scriptedSeedProvider{results: [][]*Host{{server.host()}}}
+			policy := NewClientPolicy()
+			policy.FailIfNotConnected = true
+			policy.Timeout = 2 * time.Second
+			gm.Expect(policy.RegisterSeedCandidateProvider("consul",
+				func(map[string]any) (SeedCandidateProvider, Error) { return provider, nil })).To(gm.Succeed())
+			gm.Expect(policy.RegisterAddressTranslator("nat-table", translatorFactory)).To(gm.Succeed())
+			logs := captureWarnLogs()
+
+			client, buildErr := NewClientWithPolicyAndHost(policy, server.host())
+
+			gm.Expect(buildErr).ToNot(gm.HaveOccurred())
+			gg.DeferCleanup(client.Close)
+			gm.Expect(client.IsConnected()).To(gm.BeTrue())
+			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)), "the rejected file's provider was not closed by the time the build returned")
+			gm.Expect(provider.calls.Load()).To(gm.BeZero(), "the rejected file's provider was used")
+			gm.Expect(client.Cluster().ClientPolicy().ConnectionQueueSize).To(gm.Equal(NewClientPolicy().ConnectionQueueSize))
+			gm.Expect(logs.linesNaming(configPath)).To(gm.ContainElement(gm.SatisfyAll(
+				gm.ContainSubstring("Invalid static.client.translation.provider value 'nat-table': "+failure),
+				gm.ContainSubstring(cause))))
+
+			client.Close()
+			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)), "client close closed the rejected file's provider again")
+		},
+		gg.Entry("when it returns an error", AddressTranslatorFactory(func(map[string]any) (AddressTranslator, Error) {
+			return nil, newError(types.PARAMETER_ERROR, "no nat table")
+		}), "factory failed: ", "no nat table"),
+		gg.Entry("when it returns nil", AddressTranslatorFactory(func(map[string]any) (AddressTranslator, Error) {
+			return nil, nil
+		}), "factory returned nil", "factory returned nil"),
+		gg.Entry("when it panics", AddressTranslatorFactory(func(map[string]any) (AddressTranslator, Error) {
+			panic("no nat table")
+		}), "factory failed: no nat table", "no nat table"),
+	)
 
 	gg.It("rejects a registered provider that first appears after client creation", func() {
 		policy := registered()

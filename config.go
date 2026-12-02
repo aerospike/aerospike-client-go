@@ -217,9 +217,23 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 	client := config.Static.Client
 
 	var configPath, providerName string
+	var builtProvider SeedCandidateProvider
+	var builtTranslator AddressTranslator
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			err = invalidFactory(configPath, providerName, fmt.Sprintf("factory failed: %v", recovered))
+		}
+		if err != nil {
+			// The file is ignored as a whole, so nothing built for it is used.
+			closeSeedProvider(builtProvider)
+			closeAddressTranslator(builtTranslator)
+			return
+		}
+		if builtProvider != nil {
+			dc.registeredSeedProvider = builtProvider
+		}
+		if builtTranslator != nil {
+			dc.registeredTranslator = builtTranslator
 		}
 	}()
 
@@ -231,14 +245,14 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 			if buildErr != nil {
 				return buildErr
 			}
-			dc.registeredSeedProvider = provider
+			builtProvider = provider
 		case seedProviderNameAwsTags:
 			configPath, providerName = awsConfigPath, seedProviderNameAwsTags
 			provider, buildErr := awsProviderFromConfig(discovery.AWS)
 			if buildErr != nil {
 				return buildErr
 			}
-			dc.registeredSeedProvider = provider
+			builtProvider = provider
 		default:
 			if factory := dc.seedCandidateProviderFactories[*discovery.Provider]; factory != nil {
 				configPath, providerName = "static.client.discovery.provider", *discovery.Provider
@@ -249,7 +263,7 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 				if provider == nil {
 					return invalidFactory(configPath, providerName, "factory returned nil")
 				}
-				dc.registeredSeedProvider = provider
+				builtProvider = provider
 			}
 		}
 	}
@@ -264,7 +278,7 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 			if translator == nil {
 				return invalidFactory(configPath, providerName, "factory returned nil")
 			}
-			dc.registeredTranslator = translator
+			builtTranslator = translator
 		}
 	}
 	return nil
