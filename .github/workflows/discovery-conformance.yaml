@@ -12,6 +12,8 @@ on:
   push:
     branches:
       - stage
+      - CLIENT-5732-dev-pluggable-discovery # TODO: remove post testing
+      - temp-pluggable-discovery # TODO: remove post testing
   workflow_dispatch:
 
 jobs:
