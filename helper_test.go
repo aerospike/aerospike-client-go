@@ -177,6 +177,11 @@ func (node *Node) GetMaxErrorCount() int {
 	return node.maxErrorCount.Get()
 }
 
+// TendFailures returns how many tends in a row failed to refresh the node.
+func (node *Node) TendFailures() int {
+	return node.failures.Get()
+}
+
 func (node *Node) ResetErrorRate() {
 	node.resetErrorRate(node.cluster.clientPolicy.Load().MaxErrorRate)
 }

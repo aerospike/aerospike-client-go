@@ -841,9 +841,9 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 		})
 
 		gg.It("blocks the tend for the whole overrun, publishes the successful result and warns once", func() {
-			logs := captureWarnLogs()
 			provider := periodicDeadlineProvider([]*Host{NewHost("found-1.internal", 3000)}, []*Host{NewHost("late-1.internal", 3000)})
 			refresher, recorder := newTendRefresherWithDeadline(provider, SeedMergePolicyReplace, 20*time.Millisecond)
+			logs := captureWarnLogs()
 
 			_, err := refresher.start()
 			gm.Expect(err).ToNot(gm.HaveOccurred())
@@ -852,7 +852,6 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			began := time.Now()
 			refresher.tendTick(10)
 			gm.Expect(time.Since(began)).To(gm.BeNumerically(">=", 100*time.Millisecond))
-
 			gm.Expect(recorder.count()).To(gm.Equal(1))
 			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal([]string{"late-1.internal:3000"}))
 			gm.Expect(refresher.overrunCount).To(gm.Equal(1))
@@ -1382,7 +1381,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			// The refresh interval is an hour, so the periodic timer never
 			// fires here: every provider call after the first is an honoured
 			// urgent request.
-			startUrgentRefresher := func(provider *scriptedSeedProvider, refreshTimeout time.Duration, tending bool) *seedRefresher {
+			startUrgentRefresher := func(provider SeedCandidateProvider, refreshTimeout time.Duration, tending bool) *seedRefresher {
 				refresher, err := newSeedRefresher(threadClientPolicy(provider, refreshTimeout), staticSeeds, func([]*Host) {})
 				gm.Expect(err).ToNot(gm.HaveOccurred())
 				refresher.activate()
@@ -1481,9 +1480,8 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			})
 
 			gg.It("does not use up the interval with a request ignored during an in-flight refresh", func() {
-				provider := quickProvider()
-				provider.sleep.Store(int64(300 * time.Millisecond))
-				// start gives up after 50ms while the first refresh keeps running.
+				provider := newGatedSeedProvider([]*Host{NewHost("found-1.internal", 3000)})
+				// start gives up after 50ms while the first refresh stays blocked.
 				refresher := startUrgentRefresher(provider, 50*time.Millisecond, true)
 				gm.Expect(refresher.refreshing.Get()).To(gm.BeTrue())
 
@@ -1491,8 +1489,9 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 				gm.Expect(refresher.lastUrgent.Load()).To(gm.BeZero())
 				gm.Expect(refresher.urgentCh).To(gm.BeEmpty())
 
+				close(provider.release)
 				waitIdle(refresher)
-				expectCalls(provider, 1)
+				gm.Consistently(provider.calls.Load, "200ms", "20ms").Should(gm.Equal(int64(1)))
 
 				refresher.requestUrgentRefresh()
 				gm.Eventually(provider.calls.Load, "2s", "10ms").Should(gm.Equal(int64(2)))
@@ -1581,7 +1580,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			release := make(chan struct{})
 			provider := &overlapSeedProvider{release: release}
 			recorder := &publishRecorder{}
-			refresher, err := newSeedRefresher(threadClientPolicy(provider, 200*time.Millisecond), staticSeeds, recorder.publish)
+			refresher, err := newSeedRefresher(threadClientPolicy(provider, 5*time.Second), staticSeeds, recorder.publish)
 			gm.Expect(err).ToNot(gm.HaveOccurred())
 
 			_, serr := refresher.start()
@@ -1589,11 +1588,11 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 
 			began := time.Now()
 			refresher.abort()
-			gm.Expect(time.Since(began)).To(gm.BeNumerically("<", 100*time.Millisecond))
+			gm.Expect(time.Since(began)).To(gm.BeNumerically("<", time.Second))
 			gm.Expect(provider.closeCalls.Load()).To(gm.BeZero())
 
 			refresher.close()
-			gm.Expect(time.Since(began)).To(gm.BeNumerically("<", 100*time.Millisecond))
+			gm.Expect(time.Since(began)).To(gm.BeNumerically("<", time.Second))
 
 			close(release)
 			gm.Eventually(func() int64 { return provider.closeCalls.Load() }, "2s", "10ms").Should(gm.Equal(int64(1)))

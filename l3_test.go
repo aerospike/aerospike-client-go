@@ -15,9 +15,14 @@
 package aerospike_test
 
 import (
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"errors"
 	"fmt"
 	"net"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +34,229 @@ import (
 	as "github.com/aerospike/aerospike-client-go/v8"
 	"github.com/aerospike/aerospike-client-go/v8/types"
 )
+
+const (
+	l3Set           = "l3-pass-through"
+	l3RoutingWait   = 120 * time.Second
+	l3Skip          = "Kubernetes pass-through needs a kind cluster running the Aerospike Kubernetes Operator: run the discovery-k8s workflow (DISCOVERY_KUBECONFIG is not set)"
+	l3SharedSkip    = "shared-endpoint pass-through needs multiPodPerHost: true with every pod advertising one endpoint hostname (the l3, l3-nlb or l3-tls cluster of the discovery-k8s workflow)"
+	l3PerNodeSkip   = "per-node pass-through needs configuredIP and multiPodPerHost: false with each kind worker labelled with its own endpoint hostname. The discovery-k8s workflow builds no such cluster"
+	l3NLBPerPodSkip = "networkLoadBalancer pass-through with one pod per node needs networkLoadBalancer and multiPodPerHost: false (the l3-nlb-per-pod cluster of the discovery-k8s workflow)"
+)
+
+// Shared-endpoint: pass-through client seeded at ingress holds one node per
+// pod at hostname:NodePort and owns every partition.
+func TestL3PassThroughSharedEndpoint(t *testing.T) {
+	skipUnlessL3(t)
+	cluster := l3FindCluster(t)
+	if !cluster.multiPodPerHost(t) {
+		t.Skip(l3SharedSkip)
+	}
+	hostname := l3EndpointHostname(t)
+	l3RequireSharedEndpoint(t, cluster, hostname)
+
+	cluster.ensureSize(t, l3MinPods)
+	pods := cluster.pods(t)
+	if len(pods) < l3MinPods {
+		t.Fatalf("%d pods, want at least %d", len(pods), l3MinPods)
+	}
+	expected := l3SharedAdvertised(t, cluster, hostname, pods)
+	l3AssertRouted(t, pods, expected)
+}
+
+// Per-node: one pod per worker at worker-hostname:hostPort. Skips on the
+// shared-endpoint cluster the workflow builds.
+func TestL3PassThroughPerNode(t *testing.T) {
+	skipUnlessL3(t)
+	cluster := l3FindCluster(t)
+	if cluster.multiPodPerHost(t) || cluster.alternateAccess(t) != l3ConfiguredIP {
+		t.Skip(l3PerNodeSkip)
+	}
+	pods := cluster.pods(t)
+	if len(pods) < l3MinPods {
+		t.Fatalf("%d pods, want at least %d", len(pods), l3MinPods)
+	}
+	expected := l3PerNodeAdvertised(t, cluster, pods)
+	l3AssertRouted(t, pods, expected)
+}
+
+// networkLoadBalancer, one pod per worker: no node label, no hostPort, each pod
+// at the AerospikeCluster address and its own Service NodePort.
+func TestL3PassThroughNetworkLoadBalancerPerPod(t *testing.T) {
+	skipUnlessL3(t)
+	cluster := l3FindCluster(t)
+	if !cluster.networkLoadBalancer(t) || cluster.multiPodPerHost(t) {
+		t.Skip(l3NLBPerPodSkip)
+	}
+	hostname := l3EndpointHostname(t)
+	l3RequireSharedEndpoint(t, cluster, hostname)
+
+	cluster.ensureSize(t, l3MinPods)
+	pods := cluster.pods(t)
+	expected := l3LoadBalancerPerPodAdvertised(t, cluster, hostname, pods)
+	l3AssertRouted(t, pods, expected)
+}
+
+func skipUnlessL3(t *testing.T) {
+	t.Helper()
+	if strings.TrimSpace(os.Getenv("DISCOVERY_KUBECONFIG")) == "" {
+		t.Skip(l3Skip)
+	}
+}
+
+// hostname:NodePort per pod, plus the NodePorts the workflow published.
+func l3SharedAdvertised(t *testing.T, cluster l3Cluster, hostname string, pods []l3Pod) map[string]string {
+	t.Helper()
+	expected := l3HostnameNodePorts(t, cluster, hostname, pods)
+	listed := l3CSVPorts(t, "DISCOVERY_SERVICE_NODE_PORTS")
+	live := make(map[int]string, len(expected))
+	for pod, alt := range expected {
+		live[l3ParseHost(t, alt).Port] = pod
+	}
+	for _, published := range listed {
+		if _, ok := live[published]; !ok {
+			t.Fatalf("workflow NodePort %d is not a pod Service port %v", published, live)
+		}
+	}
+	return expected
+}
+
+// hostname:NodePort per pod, one pod per worker and no hostPort.
+func l3LoadBalancerPerPodAdvertised(t *testing.T, cluster l3Cluster, hostname string, pods []l3Pod) map[string]string {
+	t.Helper()
+	l3AssertOnePodPerWorker(t, pods)
+	port := cluster.servicePort(t)
+	for _, pod := range pods {
+		if got := cluster.hostPort(t, pod.name, port); got != 0 {
+			t.Fatalf("pod %s hostPort for %d is %d, want none", pod.name, port, got)
+		}
+	}
+	return l3HostnameNodePorts(t, cluster, hostname, pods)
+}
+
+func l3AssertOnePodPerWorker(t *testing.T, pods []l3Pod) {
+	t.Helper()
+	workers := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		if other, dup := workers[pod.node]; dup {
+			t.Fatalf("worker %s runs both %s and %s, want one pod per worker", pod.node, other, pod.name)
+		}
+		workers[pod.node] = pod.name
+	}
+}
+
+// worker-label:hostPort per pod. One pod and one hostname per worker.
+func l3PerNodeAdvertised(t *testing.T, cluster l3Cluster, pods []l3Pod) map[string]string {
+	t.Helper()
+	l3AssertOnePodPerWorker(t, pods)
+	port := cluster.servicePort(t)
+	expected := make(map[string]string, len(pods))
+	labels := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		label := l3NodeLabel(t, pod.node, l3AlternateAccessLabel)
+		hostPort := cluster.hostPort(t, pod.name, port)
+		t.Logf("pod %s label=%s hostPort=%d", pod, label, hostPort)
+		if label == "" {
+			t.Fatalf("worker %s has no configured-alternate-access-address label", pod.node)
+		}
+		if hostPort <= 0 {
+			t.Fatalf("pod %s has no hostPort for %d", pod.name, port)
+		}
+		if other, dup := labels[label]; dup {
+			t.Fatalf("label %s is on both %s and %s, want one hostname per worker", label, other, pod.node)
+		}
+		labels[label] = pod.node
+		expected[pod.name] = net.JoinHostPort(label, strconv.Itoa(hostPort))
+	}
+	return expected
+}
+
+func l3AssertRouted(t *testing.T, pods []l3Pod, expected map[string]string) {
+	t.Helper()
+	logs := captureDiscoveryLogs(t)
+	policy := l3Policy()
+	seeds := l3Seeds(t)
+	client := newDiscoveryClient(t, policy, seeds...)
+
+	var masters []*as.Node
+	if !waitFor(l3RoutingWait, 500*time.Millisecond, func() bool {
+		masters = as.PartitionMasters(client, l3Namespace())
+		return len(client.GetNodes()) == len(pods) && l3Unowned(client, masters) == 0 && len(l3MasterNames(masters)) == len(pods)
+	}) {
+		masters = as.PartitionMasters(client, l3Namespace())
+		t.Fatalf("after %s: nodes=%d want %d, unowned=%d, owners=%v",
+			l3RoutingWait, len(client.GetNodes()), len(pods), l3Unowned(client, masters), l3MasterNames(masters))
+	}
+
+	l3AssertNodesMatchPods(t, client, seeds, pods, expected)
+	l3AssertEachNodeServes(t, client, masters)
+	l3AssertNoCollisions(t, logs)
+}
+
+func l3AssertRoutedTo(t *testing.T, cluster *as.Cluster, write *as.WritePolicy, read *as.BasePolicy, key *as.Key, want *as.Node) {
+	t.Helper()
+	wpart, err := as.PartitionForWrite(cluster, &write.BasePolicy, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := wpart.GetNodeWrite(cluster)
+	if err != nil || got != want {
+		t.Fatalf("write of %v routes to %v (%v), want %s", key, got, err, want.GetName())
+	}
+	rpart, err := as.PartitionForRead(cluster, read, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err = rpart.GetNodeRead(cluster)
+	if err != nil || got != want {
+		t.Fatalf("read of %v routes to %v (%v), want %s", key, got, err, want.GetName())
+	}
+}
+
+func l3AssertReachableAt(t *testing.T, name, advertised string) {
+	t.Helper()
+	client := newDiscoveryClient(t, l3Policy(), l3ParseHost(t, advertised))
+	node, err := client.Cluster().GetNodeByName(name)
+	if err != nil {
+		t.Fatalf("second client seeded at %s did not find %s: %v", advertised, name, err)
+	}
+	l3AssertHostIs(t, advertised, node.GetHost())
+	if !node.IsActive() {
+		t.Fatalf("%s at %s is not active", name, advertised)
+	}
+}
+
+// Fails if a pod was left with no address of its own.
+func l3AssertNoCollisions(t *testing.T, logs *discoveryLogCapture) {
+	t.Helper()
+	if got := logs.containing(l2CollisionMarker); len(got) > 0 {
+		t.Fatalf("pass-through collided: %v", got)
+	}
+}
+
+func l3ParseHost(t *testing.T, advertised string) *as.Host {
+	t.Helper()
+	hosts, err := as.NewHosts(advertised)
+	if err != nil || len(hosts) != 1 {
+		t.Fatalf("advertised %q: %v %v", advertised, hosts, err)
+	}
+	return hosts[0]
+}
+
+func l3KeyForPartition(t *testing.T, ns, user string, partition int) *as.Key {
+	t.Helper()
+	digest := make([]byte, 20)
+	digest[0] = byte(partition)
+	digest[1] = byte(partition >> 8)
+	key, err := as.NewKeyWithDigest(ns, l3Set, user, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key.PartitionId() != partition {
+		t.Fatalf("key digest maps to partition %d, want %d", key.PartitionId(), partition)
+	}
+	return key
+}
 
 const (
 	l3ScaleSet            = "l3-scale"
@@ -100,7 +328,7 @@ func TestL3ScaleDownRemovesNodeWithoutRetryStorm(t *testing.T) {
 	pods := cluster.pods(t)
 	removed := l3HighestOrdinal(t, pods)
 	policy := l3Policy()
-	client := l3Client(t, policy, l3Seeds(t)...)
+	client := newDiscoveryClient(t, policy, l3Seeds(t)...)
 	l3AwaitRouting(t, "scale-down-before", client, size)
 
 	victim := l3NodeOf(t, client, removed)
@@ -308,7 +536,7 @@ func TestL3AdvertisedAddressSurvivesPodReschedule(t *testing.T) {
 		t.Fatalf("%s has no Service NodePort for %d", victim.name, port)
 	}
 	want := net.JoinHostPort(state.hostname, strconv.Itoa(nodePort))
-	client := l3Client(t, l3Policy(), l3Seeds(t)...)
+	client := newDiscoveryClient(t, l3Policy(), l3Seeds(t)...)
 	l3AwaitRouting(t, "reschedule-before", client, size)
 	before := l3NodeOf(t, client, victim)
 	if before == nil {
@@ -365,7 +593,7 @@ func TestL3PodOnRecreatedNodeAdvertisesClusterAddress(t *testing.T) {
 	if got := l3NodeLabel(t, worker, l3NodeMark); got != "set-through-api" {
 		t.Fatalf("%s %s %q, want set-through-api", worker, l3NodeMark, got)
 	}
-	client := l3Client(t, l3Policy(), l3Seeds(t)...)
+	client := newDiscoveryClient(t, l3Policy(), l3Seeds(t)...)
 	l3AwaitRouting(t, "node-before", client, size)
 
 	cluster.recreateNode(t, worker, victim.name)
@@ -649,4 +877,279 @@ func (load *l3Load) close(t *testing.T) {
 	case <-time.After(l3RoutingWait):
 		t.Errorf("load threads did not stop within %s", l3RoutingWait)
 	}
+}
+
+const (
+	l3TlsNoKubeconfig = "Kubernetes TLS name needs a kind cluster running the Aerospike Kubernetes Operator: run test/discovery/run_l3.sh or the discovery-k8s workflow (DISCOVERY_KUBECONFIG is not set)"
+	l3TlsProfile      = "Kubernetes TLS name needs DISCOVERY_TLS_CA_FILE and DISCOVERY_TLS_NAME, set once .github/discovery/enable-l3-tls.sh serves TLS on the AerospikeCluster (run_l3.sh L3_PROFILE=tls, or the discovery-k8s workflow)"
+)
+
+var l3TlsPeer = regexp.MustCompile(`\[([0-9A-Fa-f]+),([^,\[\]]*),\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\]`)
+
+// Shared cert SAN is the cluster tls-name, not the endpoint hostname.
+// Seed with that tls-name succeeds. Hostname as tls-name fails the handshake.
+func TestL3TlsSharedCertificateCarriesTlsNameAndClientValidatesAgainstIt(t *testing.T) {
+	l3RequireTlsCluster(t)
+	cluster := l3FindCluster(t)
+	endpoint := l3EndpointHostname(t)
+	tlsName := strings.TrimSpace(os.Getenv("DISCOVERY_TLS_NAME"))
+	if got := cluster.get(t, ".spec.aerospikeConfig.network.service['tls-name']"); got != tlsName {
+		t.Fatalf("AerospikeCluster tls-name %q, want %s", got, tlsName)
+	}
+	if cluster.get(t, ".spec.aerospikeNetworkPolicy.alternateAccess") !=
+		cluster.get(t, ".spec.aerospikeNetworkPolicy.tlsAlternateAccess") {
+		t.Fatalf("tlsAlternateAccess %q, want alternateAccess %q",
+			cluster.get(t, ".spec.aerospikeNetworkPolicy.tlsAlternateAccess"),
+			cluster.get(t, ".spec.aerospikeNetworkPolicy.alternateAccess"))
+	}
+
+	nlb := cluster.networkLoadBalancer(t)
+	tlsAddress := l3RequireTlsAddress(t, cluster, endpoint)
+	t.Logf("L3-TLS-ADDRESSES alternateAccess=%s clear=%s tls=%s", cluster.alternateAccess(t), endpoint, tlsAddress)
+
+	cluster.ensureSize(t, l3MinPods)
+	l3AssertTlsCertificate(t, cluster, tlsName, endpoint)
+
+	tlsPort := l3Atoi(t, "tls-port", cluster.get(t, ".spec.aerospikeConfig.network.service['tls-port']"))
+	port := cluster.servicePort(t)
+	pods := cluster.pods(t)
+	if len(pods) < l3MinPods {
+		t.Fatalf("%d pods, want at least %d", len(pods), l3MinPods)
+	}
+	podsByIP := make(map[string]l3Pod, len(pods))
+	expected := make(map[string]string, len(pods))
+	expectedClear := make(map[string]string, len(pods))
+	for _, pod := range pods {
+		nodePort := cluster.nodePort(t, pod.name, tlsPort)
+		clearNodePort := cluster.nodePort(t, pod.name, port)
+		t.Logf("L3-TLS-POD %s tlsServiceNodePort=%d serviceNodePort=%d", pod, nodePort, clearNodePort)
+		if nodePort <= 0 {
+			t.Fatalf("pod %s has no Service NodePort for %d", pod.name, tlsPort)
+		}
+		if clearNodePort <= 0 {
+			t.Fatalf("pod %s has no Service NodePort for %d", pod.name, port)
+		}
+		podsByIP[pod.ip] = pod
+		expected[pod.name] = net.JoinHostPort(tlsAddress, strconv.Itoa(nodePort))
+		expectedClear[pod.name] = net.JoinHostPort(endpoint, strconv.Itoa(clearNodePort))
+	}
+
+	policy := l3TlsPolicy(t)
+	seedPort := cluster.nodePort(t, pods[0].name, tlsPort)
+	seed := &as.Host{Name: tlsAddress, TLSName: tlsName, Port: seedPort}
+	captureDiscoveryLogs(t)
+	client := newDiscoveryClient(t, policy, seed)
+
+	var masters []*as.Node
+	if !waitFor(l3RoutingWait, 500*time.Millisecond, func() bool {
+		masters = as.PartitionMasters(client, l3Namespace())
+		return len(client.GetNodes()) == len(pods) && l3Unowned(client, masters) == 0 && len(l3MasterNames(masters)) == len(pods)
+	}) {
+		masters = as.PartitionMasters(client, l3Namespace())
+		t.Fatalf("Client seeded at %s:%d did not hold %d nodes owning every partition within %s: nodes=%d unowned=%d owners=%v",
+			seed.Name, seed.Port, len(pods), l3RoutingWait, len(client.GetNodes()), l3Unowned(client, masters), l3MasterNames(masters))
+	}
+
+	nodeNames := map[string]struct{}{}
+	advertisedPeers := map[string]struct{}{}
+	matched := map[string]struct{}{}
+	for _, node := range client.GetNodes() {
+		nodeNames[node.GetName()] = struct{}{}
+	}
+	for _, node := range client.GetNodes() {
+		info, err := node.RequestInfo(as.NewInfoPolicy(), "service-tls-std", "service-tls-alt", "peers-tls-alt", "service-clear-alt")
+		if err != nil {
+			t.Fatalf("info %s: %v", node.GetName(), err)
+		}
+		pod, ok := l3PodByAccess(t, podsByIP, info["service-tls-std"])
+		if !ok {
+			t.Fatalf("node %s TLS access %q matches no pod IP %v", node.GetName(), info["service-tls-std"], l3PodIPs(pods))
+		}
+		if _, dup := matched[pod.name]; dup {
+			t.Fatalf("pod %s matched twice", pod.name)
+		}
+		matched[pod.name] = struct{}{}
+		peers := l3ParseTlsPeers(info["peers-tls-alt"])
+		t.Logf("L3-TLS-NAME pod=%s node=%s tlsAlternate=%s expected=%s clearAlternate=%s expectedClear=%s clientTlsName=%s peersTlsAlt=%s",
+			pod.name, node.GetName(), info["service-tls-alt"], expected[pod.name], info["service-clear-alt"],
+			expectedClear[pod.name], node.GetHost().TLSName, info["peers-tls-alt"])
+		if info["service-tls-alt"] != expected[pod.name] {
+			t.Fatalf("pod %s TLS alternate address %q, want %s", pod.name, info["service-tls-alt"], expected[pod.name])
+		}
+		if nlb && info["service-clear-alt"] != expectedClear[pod.name] {
+			t.Fatalf("pod %s clear alternate address %q, want %s", pod.name, info["service-clear-alt"], expectedClear[pod.name])
+		}
+		if node.GetHost().TLSName != tlsName {
+			t.Fatalf("node %s client tls-name %q, want %s", node.GetName(), node.GetHost().TLSName, tlsName)
+		}
+		if len(peers) != len(pods)-1 {
+			t.Fatalf("pod %s peers %s count %d, want %d", pod.name, info["peers-tls-alt"], len(peers), len(pods)-1)
+		}
+		for _, peer := range peers {
+			if peer.tlsName != tlsName {
+				t.Fatalf("pod %s tls-name for peer %s is %q, want %s", pod.name, peer.node, peer.tlsName, tlsName)
+			}
+			if _, ok := nodeNames[peer.node]; !ok {
+				t.Fatalf("pod %s advertises unknown peer %s, nodes %v", pod.name, peer.node, l3NameSet(nodeNames))
+			}
+			advertisedPeers[peer.node] = struct{}{}
+		}
+	}
+	if len(matched) != len(expected) {
+		t.Fatalf("matched pods %v, want %v", l3NameSet(matched), l3NameSet(expectedKeys(expected)))
+	}
+	if !l3SameNames(nodeNames, advertisedPeers) {
+		t.Fatalf("Nodes advertised as peers %v, want %v", l3NameSet(advertisedPeers), l3NameSet(nodeNames))
+	}
+	l3AssertEachNodeServes(t, client, masters)
+
+	wrong := &as.Host{Name: tlsAddress, TLSName: tlsAddress, Port: seedPort}
+	bad, err := as.NewClientWithPolicyAndHost(policy, wrong)
+	if err == nil {
+		bad.Close()
+		t.Fatalf("TLS handshake with %s tls-name %s accepted a certificate that names only %s; nodes=%v",
+			wrong.Name, wrong.TLSName, tlsName, bad.GetNodeNames())
+	}
+	var mismatch x509.HostnameError
+	if !errors.As(err, &mismatch) || mismatch.Host != tlsAddress {
+		t.Fatalf("TLS seed with tls-name %s failed with %v, want a certificate name mismatch", tlsAddress, err)
+	}
+	t.Logf("L3-TLS-FQDN-REJECTED seed=%s:%d tls-name=%s error=%v", wrong.Name, wrong.Port, wrong.TLSName, err)
+}
+
+func l3RequireTlsCluster(t *testing.T) {
+	t.Helper()
+	if strings.TrimSpace(os.Getenv("DISCOVERY_KUBECONFIG")) == "" {
+		t.Skip(l3TlsNoKubeconfig)
+	}
+	if strings.TrimSpace(os.Getenv("DISCOVERY_TLS_CA_FILE")) == "" || strings.TrimSpace(os.Getenv("DISCOVERY_TLS_NAME")) == "" {
+		t.Fatal(l3TlsProfile)
+	}
+}
+
+// Address every pod advertises as its TLS alternate: the endpoint under
+// configuredIP; under networkLoadBalancer loadBalancerTLSAlternateAccessAddress,
+// which is DISCOVERY_TLS_ENDPOINT_HOSTNAME when set and may differ from the clear one.
+func l3RequireTlsAddress(t *testing.T, cluster l3Cluster, endpoint string) string {
+	t.Helper()
+	if !cluster.networkLoadBalancer(t) {
+		return endpoint
+	}
+	l3RequireSharedEndpoint(t, cluster, endpoint)
+	want := endpoint
+	if tlsEndpoint := strings.TrimSpace(os.Getenv("DISCOVERY_TLS_ENDPOINT_HOSTNAME")); tlsEndpoint != "" {
+		want = tlsEndpoint
+	}
+	if got := cluster.loadBalancerTLSAddress(t); got != want {
+		t.Fatalf("loadBalancerTLSAlternateAccessAddress %q, want %s", got, want)
+	}
+	return want
+}
+
+func l3TlsPolicy(t *testing.T) *as.ClientPolicy {
+	t.Helper()
+	policy := l3Policy()
+	policy.TlsConfig = l3TlsConfig(t)
+	return policy
+}
+
+func l3TlsConfig(t *testing.T) *tls.Config {
+	t.Helper()
+	path := strings.TrimSpace(os.Getenv("DISCOVERY_TLS_CA_FILE"))
+	pemBytes, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(pemBytes) {
+		t.Fatalf("no certificate in %s", path)
+	}
+	return &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+}
+
+func l3AssertTlsCertificate(t *testing.T, cluster l3Cluster, tlsName, endpoint string) {
+	t.Helper()
+	certFile := cluster.get(t, `.spec.aerospikeConfig.network.tls[?(@.name=="`+tlsName+`")]['cert-file']`)
+	index := strings.LastIndex(certFile, "/")
+	if index <= 0 {
+		t.Fatalf("cert-file %q", certFile)
+	}
+	dir := certFile[:index]
+	secret := cluster.get(t, `.spec.storage.volumes[?(@.aerospike.path=="`+dir+`")].source.secret.secretName`)
+	if secret == "" {
+		t.Fatalf("No secret volume at %s", dir)
+	}
+	block, rest := pem.Decode(cluster.secretData(t, secret, certFile[index+1:]))
+	if block == nil {
+		t.Fatalf("secret %s key %s is not PEM", secret, certFile[index+1:])
+	}
+	_ = rest
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sans := make([]string, 0, len(cert.DNSNames)+len(cert.IPAddresses))
+	for _, name := range cert.DNSNames {
+		sans = append(sans, "dns:"+name)
+	}
+	for _, ip := range cert.IPAddresses {
+		sans = append(sans, "ip:"+ip.String())
+	}
+	t.Logf("L3-TLS-CERT secret=%s/%s key=%s subject=%s sans=%v dnsNames=%v endpoint=%s",
+		cluster.namespace, secret, certFile[index+1:], cert.Subject, sans, cert.DNSNames, endpoint)
+	if !slices.Equal(cert.DNSNames, []string{tlsName}) {
+		t.Fatalf("dNSName SANs %v, want [%s]", cert.DNSNames, tlsName)
+	}
+	for _, name := range cert.DNSNames {
+		if strings.EqualFold(name, endpoint) {
+			t.Fatalf("SAN dns:%s names the endpoint %s", name, endpoint)
+		}
+	}
+	for _, ip := range cert.IPAddresses {
+		if strings.EqualFold(ip.String(), endpoint) {
+			t.Fatalf("SAN ip:%s names the endpoint %s", ip, endpoint)
+		}
+	}
+}
+
+type l3TlsPeerName struct {
+	node    string
+	tlsName string
+}
+
+func l3ParseTlsPeers(reply string) []l3TlsPeerName {
+	var peers []l3TlsPeerName
+	for _, match := range l3TlsPeer.FindAllStringSubmatch(reply, -1) {
+		peers = append(peers, l3TlsPeerName{node: match[1], tlsName: match[2]})
+	}
+	return peers
+}
+
+func l3NameSet(names map[string]struct{}) []string {
+	out := make([]string, 0, len(names))
+	for name := range names {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func expectedKeys(expected map[string]string) map[string]struct{} {
+	names := make(map[string]struct{}, len(expected))
+	for name := range expected {
+		names[name] = struct{}{}
+	}
+	return names
+}
+
+func l3SameNames(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name := range a {
+		if _, ok := b[name]; !ok {
+			return false
+		}
+	}
+	return true
 }

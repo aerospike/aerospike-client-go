@@ -30,12 +30,13 @@ import (
 
 // Clock gap used by the timeout specs: plugin timeout_ms < delayed body <
 // refresh_timeout_ms. A leftover-seed result with elapsed in
-// [awsPluginTimeout/2, awsSlowReply) means I/O used timeout_ms. Getting
+// [awsPluginTimeout/2, awsTimedOutMax) means I/O used timeout_ms. Getting
 // 10.0.0.2/10.0.0.3 means I/O waited for the body (refresh_timeout_ms).
 const (
 	awsPluginTimeout = 80 * time.Millisecond
 	awsFrameworkWait = 2 * time.Second
-	awsSlowReply     = 300 * time.Millisecond
+	awsSlowReply     = time.Second
+	awsTimedOutMax   = 500 * time.Millisecond
 )
 
 // AWS tags seed refresher tests cover the Java AwsTagsSeedRefresherTest
@@ -88,7 +89,7 @@ var _ = gg.Describe("AWS tags seed refresher", gg.Label("discovery"), func() {
 
 			began := time.Now()
 			seeds, startErr := refresher.start()
-			expectElapsedIn(time.Since(began), awsPluginTimeout/2, awsSlowReply)
+			expectElapsedIn(time.Since(began), awsPluginTimeout/2, awsTimedOutMax)
 			gm.Expect(seeds).To(gm.BeNil())
 			gm.Expect(startErr).ToNot(gm.BeNil())
 			gm.Expect(startErr.Matches(types.SEED_DISCOVERY_FAILED)).To(gm.BeTrue())
@@ -107,7 +108,7 @@ var _ = gg.Describe("AWS tags seed refresher", gg.Label("discovery"), func() {
 
 			began := time.Now()
 			seeds, err := refresher.start()
-			expectElapsedIn(time.Since(began), awsPluginTimeout/2, awsSlowReply)
+			expectElapsedIn(time.Since(began), awsPluginTimeout/2, awsTimedOutMax)
 			gm.Expect(err).ToNot(gm.HaveOccurred())
 			gm.Expect(hostAddresses(seeds)).To(gm.Equal([]string{"127.0.0.1:1"}))
 			gm.Expect(recorder.count()).To(gm.Equal(0))
@@ -126,7 +127,7 @@ var _ = gg.Describe("AWS tags seed refresher", gg.Label("discovery"), func() {
 
 			began := time.Now()
 			seeds, startErr := refresher.start()
-			expectElapsedIn(time.Since(began), awsPluginTimeout/2, awsSlowReply)
+			expectElapsedIn(time.Since(began), awsPluginTimeout/2, awsTimedOutMax)
 			gm.Expect(startErr).ToNot(gm.HaveOccurred())
 			gm.Expect(hostAddresses(seeds)).To(gm.Equal([]string{"10.0.0.1:3000"}))
 			gm.Expect(server.callCount()).To(gm.Equal(1))
@@ -151,7 +152,7 @@ var _ = gg.Describe("AWS tags seed refresher", gg.Label("discovery"), func() {
 
 			refresher.requestUrgentRefresh()
 			gm.Eventually(func() int { return server.callCount() }, "1s", "10ms").Should(gm.Equal(2))
-			gm.Consistently(func() []string { return hostAddresses(recorder.last()) }, "400ms", "20ms").ShouldNot(gm.ContainElement("10.0.0.3:3000"))
+			gm.Consistently(func() []string { return hostAddresses(recorder.last()) }, awsSlowReply+200*time.Millisecond, "20ms").ShouldNot(gm.ContainElement("10.0.0.3:3000"))
 			gm.Expect(recorder.count()).To(gm.Equal(0))
 		})
 

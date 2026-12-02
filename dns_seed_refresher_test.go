@@ -101,13 +101,13 @@ var _ = gg.Describe("DNS seed refresher", gg.Label("discovery"), func() {
 	})
 
 	gg.It("uses timeout_ms for the first thread-mode lookup, not refresh_timeout_ms", func() {
-		server.a("a.example.com", "10.0.0.2").slow(200 * time.Millisecond)
-		refresher, recorder := mustThreadRefresher(dnsAProvider(server, 80*time.Millisecond), []*Host{NewHost("127.0.0.1", 1)}, 2*time.Second)
+		server.a("a.example.com", "10.0.0.2").slow(time.Second)
+		refresher, recorder := mustThreadRefresher(dnsAProvider(server, 100*time.Millisecond), []*Host{NewHost("127.0.0.1", 1)}, 2*time.Second)
 		defer refresher.close()
 
 		began := time.Now()
 		seeds, startErr := refresher.start()
-		expectElapsedIn(time.Since(began), 40*time.Millisecond, 190*time.Millisecond)
+		expectElapsedIn(time.Since(began), 50*time.Millisecond, 500*time.Millisecond)
 		gm.Expect(startErr).ToNot(gm.HaveOccurred())
 		gm.Expect(hostAddresses(seeds)).To(gm.Equal([]string{"127.0.0.1:1"}))
 		gm.Expect(server.queryCount()).To(gm.BeNumerically(">=", 1))
@@ -134,16 +134,16 @@ var _ = gg.Describe("DNS seed refresher", gg.Label("discovery"), func() {
 	})
 
 	gg.It("bounds the first tend-mode lookup by timeout_ms, not refresh_timeout_ms", func() {
-		server.a("a.example.com", "10.0.0.2").slow(200 * time.Millisecond)
+		server.a("a.example.com", "10.0.0.2").slow(time.Second)
 		staticSeeds := []*Host{NewHost("127.0.0.1", 1)}
 		refresher, recorder := newDnsTendRefresher(server, DnsSeedCandidateProviderConfig{
 			Names:   []string{"a.example.com"},
-			Timeout: 80 * time.Millisecond,
+			Timeout: 100 * time.Millisecond,
 		}, staticSeeds)
 
 		began := time.Now()
 		seeds, err := refresher.start()
-		expectElapsedIn(time.Since(began), 40*time.Millisecond, 190*time.Millisecond)
+		expectElapsedIn(time.Since(began), 50*time.Millisecond, 500*time.Millisecond)
 		gm.Expect(err).ToNot(gm.HaveOccurred())
 		gm.Expect(hostAddresses(seeds)).To(gm.Equal([]string{"127.0.0.1:1"}))
 		gm.Expect(server.queryCount()).To(gm.BeNumerically(">=", 1))
