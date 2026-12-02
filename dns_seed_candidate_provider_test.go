@@ -17,9 +17,6 @@ package aerospike
 import (
 	"time"
 
-	"gopkg.in/yaml.v3"
-
-	dynconfig "github.com/aerospike/aerospike-client-go/v8/config"
 	"github.com/aerospike/aerospike-client-go/v8/internal/discovery/dns"
 	gg "github.com/onsi/ginkgo/v2"
 	gm "github.com/onsi/gomega"
@@ -334,7 +331,10 @@ static:
 	})
 
 	gg.It("invalidates the file when a dns value is rejected by the provider", func() {
-		yamlText := `
+		server := startFakeInfoServer()
+		logs := captureWarnLogs()
+
+		client, configPath := newClientFromConfigFile(NewClientPolicy(), server, `
 static:
   client:
     max_connections_per_node: 77
@@ -343,17 +343,15 @@ static:
       dns:
         names: [seeds.example.com]
         servers: [seeds.example.com]
-`
-		policy := NewClientPolicy()
-		config := registrationHarness(policy, yamlText)
-		config.initConfig()
-		expectFileDropped(config, policy)
-		gm.Expect(policy.copy().mapStatic(config).ConnectionQueueSize).To(gm.Equal(NewClientPolicy().ConnectionQueueSize))
+`)
+
+		expectFileIgnored(client, logs, configPath,
+			"Invalid static.client.discovery.dns: Invalid DNS seed provider server: 'seeds.example.com': expected an IP address")
 	})
 
 	gg.It("keeps the built dns provider when the file is reloaded with different dns settings", func() {
-		policy := NewClientPolicy()
-		config := registrationHarness(policy, `
+		server := startFakeInfoServer()
+		client, configPath := newClientFromConfigFile(NewClientPolicy(), server, `
 static:
   client:
     discovery:
@@ -362,15 +360,11 @@ static:
         names: [seeds.example.com]
         port: 3100
         servers: ["127.0.0.1"]
+        timeout_ms: 100
 `)
-		config.initConfig()
-		first := policy.copy().mapStatic(config)
-		dnsProvider := asDnsProvider(first.SeedProvider)
-		gm.Expect(dnsProvider.resolver.Config().Port).To(gm.Equal(3100))
+		dnsProvider := asDnsProvider(client.Cluster().ClientPolicy().SeedProvider)
 
-		config.skipFactoryBuild = true
-		changed := &dynconfig.Config{}
-		gm.Expect(yaml.Unmarshal([]byte(`
+		writeConfigFile(configPath, `
 static:
   client:
     max_connections_per_node: 97
@@ -380,34 +374,34 @@ static:
         names: [other.example.com]
         port: 3000
         servers: ["10.0.0.1"]
-`), changed)).To(gm.Succeed())
-		config.configProvider.(*stubConfigProvider).config = changed
-		config.initConfig()
-		second := policy.copy().mapStatic(config)
+`+dynamicReloadMarker)
+		expectReloaded(client)
+		gm.Expect(client.Cluster().ClientPolicy().ConnectionQueueSize).To(gm.Equal(NewClientPolicy().ConnectionQueueSize), "the reload applied a static setting")
 
-		gm.Expect(second.SeedProvider).To(gm.BeIdenticalTo(first.SeedProvider))
-		gm.Expect(second.ConnectionQueueSize).To(gm.Equal(97))
+		gm.Expect(client.Cluster().ClientPolicy().SeedProvider).To(gm.BeIdenticalTo(dnsProvider))
 		gm.Expect(dnsProvider.resolver.Config().Names).To(gm.Equal([]string{"seeds.example.com"}))
 		gm.Expect(dnsProvider.resolver.Config().Port).To(gm.Equal(3100))
 	})
 
 	gg.It("rejects a dns provider that first appears after client creation", func() {
-		policy := NewClientPolicy()
-		config := registrationHarness(policy, `
+		server := startFakeInfoServer()
+		logs := captureWarnLogs()
+		client, configPath := newClientFromConfigFile(NewClientPolicy(), server, rejectedAtCreationYaml)
+
+		writeConfigFile(configPath, `
 static:
   client:
+    max_connections_per_node: 99
     discovery:
       provider: dns
       dns:
         names: [seeds.example.com]
+        port: 3100
         servers: ["127.0.0.1"]
+        timeout_ms: 100
 `)
-		config.skipFactoryBuild = true
-		config.initConfig()
+		expectRestartRequired(logs, configPath)
 
-		expectFileDropped(config, policy)
-		err := config.pluginAtCreationOnly(config.configProvider.LoadConfig(""))
-		gm.Expect(err).To(gm.HaveOccurred())
-		gm.Expect(err.Error()).To(gm.ContainSubstring("restart the client to apply it"))
+		expectFileIgnored(client, logs, configPath, "static.client.discovery.provider 'dns' is built at client creation; restart the client to apply it")
 	})
 })

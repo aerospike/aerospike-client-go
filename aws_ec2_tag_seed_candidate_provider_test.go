@@ -19,9 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"gopkg.in/yaml.v3"
-
-	dynconfig "github.com/aerospike/aerospike-client-go/v8/config"
 	"github.com/aerospike/aerospike-client-go/v8/internal/discovery/aws"
 	gg "github.com/onsi/ginkgo/v2"
 	gm "github.com/onsi/gomega"
@@ -512,7 +509,10 @@ static:
 	})
 
 	gg.It("drops the file when the provider constructor rejects a YAML value", func() {
-		yamlText := `
+		server := startFakeInfoServer()
+		logs := captureWarnLogs()
+
+		client, configPath := newClientFromConfigFile(NewClientPolicy(), server, `
 static:
   client:
     max_connections_per_node: 77
@@ -524,17 +524,18 @@ static:
           - name: tag:a
             values: [b]
         endpoint: ftp://ec2.example.com
-`
-		policy := NewClientPolicy()
-		config := registrationHarness(policy, yamlText)
-		config.initConfig()
-		expectFileDropped(config, policy)
-		gm.Expect(policy.copy().mapStatic(config).ConnectionQueueSize).To(gm.Equal(NewClientPolicy().ConnectionQueueSize))
+`)
+
+		expectFileIgnored(client, logs, configPath,
+			"Invalid static.client.discovery.aws: Invalid AWS EC2 seed provider endpoint: 'ftp://ec2.example.com': expected http or https URL with a host and no query")
 	})
 
 	gg.It("keeps the NewClient provider when a reload changes aws settings", func() {
-		policy := NewClientPolicy()
-		config := registrationHarness(policy, `
+		setenvForSpec("AWS_ACCESS_KEY_ID", "AKIDEXAMPLE")
+		setenvForSpec("AWS_SECRET_ACCESS_KEY", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY")
+		setenvForSpec("AWS_SESSION_TOKEN", "")
+		server := startFakeInfoServer()
+		client, configPath := newClientFromConfigFile(NewClientPolicy(), server, `
 static:
   client:
     discovery:
@@ -545,15 +546,12 @@ static:
           - name: tag:a
             values: [b]
         port: 3100
+        endpoint: http://127.0.0.1:1
+        timeout_ms: 100
 `)
-		config.initConfig()
-		first := policy.copy().mapStatic(config)
-		awsProvider := asAwsProvider(first.SeedProvider)
-		gm.Expect(awsProvider.client.Config().Port).To(gm.Equal(3100))
+		awsProvider := asAwsProvider(client.Cluster().ClientPolicy().SeedProvider)
 
-		config.skipFactoryBuild = true
-		changed := &dynconfig.Config{}
-		gm.Expect(yaml.Unmarshal([]byte(`
+		writeConfigFile(configPath, `
 static:
   client:
     max_connections_per_node: 97
@@ -565,22 +563,24 @@ static:
           - name: tag:a
             values: [other]
         port: 3000
-`), changed)).To(gm.Succeed())
-		config.configProvider.(*stubConfigProvider).config = changed
-		config.initConfig()
-		second := policy.copy().mapStatic(config)
+`+dynamicReloadMarker)
+		expectReloaded(client)
+		gm.Expect(client.Cluster().ClientPolicy().ConnectionQueueSize).To(gm.Equal(NewClientPolicy().ConnectionQueueSize), "the reload applied a static setting")
 
-		gm.Expect(second.SeedProvider).To(gm.BeIdenticalTo(first.SeedProvider))
-		gm.Expect(second.ConnectionQueueSize).To(gm.Equal(97))
+		gm.Expect(client.Cluster().ClientPolicy().SeedProvider).To(gm.BeIdenticalTo(awsProvider))
 		gm.Expect(awsProvider.client.Config().Region).To(gm.Equal("us-east-1"))
 		gm.Expect(awsProvider.client.Config().Port).To(gm.Equal(3100))
 	})
 
 	gg.It("requires a client restart when aws-tags first appears on reload", func() {
-		policy := NewClientPolicy()
-		config := registrationHarness(policy, `
+		server := startFakeInfoServer()
+		logs := captureWarnLogs()
+		client, configPath := newClientFromConfigFile(NewClientPolicy(), server, rejectedAtCreationYaml)
+
+		writeConfigFile(configPath, `
 static:
   client:
+    max_connections_per_node: 99
     discovery:
       provider: aws-tags
       aws:
@@ -588,13 +588,12 @@ static:
         filters:
           - name: tag:a
             values: [b]
+        port: 3100
+        endpoint: http://127.0.0.1:1
+        timeout_ms: 100
 `)
-		config.skipFactoryBuild = true
-		config.initConfig()
+		expectRestartRequired(logs, configPath)
 
-		expectFileDropped(config, policy)
-		err := config.pluginAtCreationOnly(config.configProvider.LoadConfig(""))
-		gm.Expect(err).To(gm.HaveOccurred())
-		gm.Expect(err.Error()).To(gm.ContainSubstring("restart the client to apply it"))
+		expectFileIgnored(client, logs, configPath, "static.client.discovery.provider 'aws-tags' is built at client creation; restart the client to apply it")
 	})
 })
