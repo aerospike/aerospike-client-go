@@ -1,5 +1,14 @@
 # Change History
 
+## December 1 2026: v6.16.2
+
+Minor backported fix release.
+
+- **Fixes**
+  - [CLIENT-6017] Fixed where object Query/Scan hung when a second error was sent on the Errors() channel.
+  - [CLIENT-6016] Fixed where object Query/Scan APIs dropped the executor's final error (max retries or timeout) and returned partial results with no error.
+  - [CLIENT-6015] Fixed where Query reported errors from retried attempts even when a later retry completed every partition.
+
 ## January 7 2026: v6.16.1
 
 Minor backported fix release.
