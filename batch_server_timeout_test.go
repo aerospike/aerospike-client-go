@@ -362,6 +362,7 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 			gm.Expect(records).To(gm.HaveLen(count))
 			for _, rec := range records {
 				gm.Expect(rec.ResultCode).To(gm.Equal(types.TIMEOUT))
+				gm.Expect(rec.InDoubt).To(gm.BeTrue())
 			}
 		})
 
@@ -378,6 +379,7 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 			gm.Expect(records).To(gm.HaveLen(count))
 			for _, rec := range records {
 				gm.Expect(rec.ResultCode).To(gm.Equal(types.TIMEOUT))
+				gm.Expect(rec.InDoubt).To(gm.BeTrue())
 			}
 		})
 
@@ -409,6 +411,35 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 			}
 		})
 	}
+
+	gg.It("Put must retry a server TIMEOUT on the same replica and connection", func() {
+		key := missingKeys(1)[0]
+		policy := as.NewWritePolicy(0, 0)
+		policy.TotalTimeout = 5 * time.Second
+		policy.SocketTimeout = 2 * time.Second
+		policy.MaxRetries = 2
+		policy.SleepBetweenRetries = 0
+
+		cmd, err := as.NewWriteCommand(pclient.Cluster(), policy, key, []*as.Bin{as.NewBin("value", 1)}, nil)
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		defer func() { _, _ = client.Delete(nil, key) }()
+
+		requests := proxy.requests.Load()
+		closes := proxy.clientCloses.Load()
+		// a successful write replies OK, so turn it into TIMEOUT
+		proxy.rewriteOK.Store(true)
+		proxy.rewrite.Store(true)
+		execErr := cmd.Execute()
+		proxy.rewrite.Store(false)
+		proxy.rewriteOK.Store(false)
+		time.Sleep(200 * time.Millisecond)
+
+		gm.Expect(execErr).To(gm.HaveOccurred())
+		gm.Expect(execErr.Matches(types.TIMEOUT)).To(gm.BeTrue())
+		gm.Expect(proxy.requests.Load() - requests).To(gm.BeNumerically(">", 1))
+		gm.Expect(cmd.RetrySequence()).To(gm.BeZero(), "the retry moved to another replica")
+		gm.Expect(proxy.clientCloses.Load()-closes).To(gm.BeZero(), "a connection was closed")
+	})
 
 	gg.It("Get must retry a server TIMEOUT on the same connection", func() {
 		key := missingKeys(1)[0]

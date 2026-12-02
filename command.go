@@ -4070,7 +4070,8 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 					return errChain.setInDoubt(ifc.isRead(), cmd.commandSentCounter)
 				}
 
-				isClientTimeout = false
+				// keeps the retry on the same replica, as before server timeouts kept the connection
+				isClientTimeout = true
 				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
 				continue
 			}
