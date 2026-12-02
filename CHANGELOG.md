@@ -1,5 +1,19 @@
 # Change History
 
+## December 1 2026: v7.10.3
+
+Minor fix release.
+
+- **Fixes**
+  - [CLIENT-6017] Fixed where object Query/Scan hung when a second error was sent on the Errors() channel.
+  - [CLIENT-6016] Fixed where object Query/Scan APIs dropped the executor's final error (max retries or timeout) and returned partial results with no error.
+  - [CLIENT-6015] Fixed where Query reported errors from retried attempts even when a later retry completed every partition.
+  - [CLIENT-6007] Fixed where a query returned a bogus empty record and stalled until SocketTimeout on a PARTITION_UNAVAILABLE reply without PARTITION_DONE.
+  - [CLIENT-5774] Fixed where NewClientWithPolicyAndHost leaked node connections when the initial cluster tend timed out.
+  - [CLIENT-5768] Fixed where a hung socket close stalled cluster tend and the connection pool.
+  - [CLIENT-5514] Fixed where a connection buffer was returned to the shared pool while still in use when UseCompression was enabled.
+  - [CLIENT-4564] Fixed where batch executeSingle ignored errors when AllowPartialResults was true.
+
 ## January 7 2026: v7.10.2
 
 Minor fix release.
