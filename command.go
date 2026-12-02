@@ -252,6 +252,10 @@ type baseCommand struct {
 	// are not retried if they error out mid-parsing
 	oneShot bool
 
+	// batchSingle marks a one-record batch sent as a single command; server
+	// result codes belong to the record, so they are never retried.
+	batchSingle bool
+
 	// will determine if the buffer will be compressed
 	// before being sent to the server
 	compressed bool
@@ -4056,6 +4060,21 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 				cmd.node.incrErrorCount()
 			}
 
+			// A server TIMEOUT is a complete response, so the connection is still usable.
+			if serverTimeoutError(err) && ifc.canPutConnBack() {
+				cmd.node.PutConnection(cmd.conn)
+				cmd.conn = nil
+
+				if cmd.batchSingle {
+					applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
+					return errChain.setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+				}
+
+				isClientTimeout = false
+				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
+				continue
+			}
+
 			if networkError(err) {
 				isClientTimeout = errors.Is(err, ErrTimeout)
 
@@ -4156,6 +4175,10 @@ func (cmd *baseCommand) parseRecordResults(ifc command, receiveSize int) (bool, 
 
 func networkError(err Error) bool {
 	return err.Matches(types.NETWORK_ERROR, types.TIMEOUT)
+}
+
+func serverTimeoutError(err Error) bool {
+	return isServerError(err) && err.resultCode() == types.TIMEOUT
 }
 
 func deviceOverloadError(err Error) bool {

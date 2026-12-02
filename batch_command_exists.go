@@ -26,6 +26,8 @@ type batchCommandExists struct {
 
 	keys        []*Key
 	existsArray []bool
+
+	serverTimeoutErr Error
 }
 
 func newBatchCommandExists(
@@ -62,6 +64,7 @@ func (cmd *batchCommandExists) cloneBatchCommand(batch *batchNode) batcher {
 }
 
 func (cmd *batchCommandExists) writeBuffer(ifc command) Error {
+	cmd.serverTimeoutErr = nil
 	if cmd.batch.Node.SupportsBatchAny() {
 		attr := newBatchAttr(cmd.policy, _INFO1_READ|_INFO1_NOBINDATA)
 		return cmd.setBatchOperate(cmd.policy, cmd.keys, cmd.batch, nil, nil, attr)
@@ -98,13 +101,17 @@ func (cmd *batchCommandExists) parseRecordResults(ifc command, receiveSize int) 
 		}
 
 		// The only valid server return codes are "ok" and "not found".
-		// If other return codes are received, then abort the batch.
-		if resultCode != 0 && resultCode != types.KEY_NOT_FOUND_ERROR {
+		// A server TIMEOUT is returned once the stream is drained; other return codes abort the batch.
+		if resultCode != 0 && resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.TIMEOUT {
 			if resultCode == types.FILTERED_OUT {
 				cmd.filteredOutCnt++
 			} else {
 				return false, cmd.capturedServerError(resultCode)
 			}
+		}
+
+		if resultCode == types.TIMEOUT && cmd.serverTimeoutErr == nil {
+			cmd.serverTimeoutErr = cmd.capturedServerError(resultCode)
 		}
 
 		info3 := cmd.dataBuffer[3]
@@ -144,7 +151,7 @@ func (cmd *batchCommandExists) commandType() commandType {
 func (cmd *batchCommandExists) executeSingle(client *Client) Error {
 	var err Error
 	for _, offset := range cmd.batch.offsets {
-		cmd.existsArray[offset], err = client.Exists(&cmd.policy.BasePolicy, cmd.keys[offset])
+		cmd.existsArray[offset], err = client.exists(&cmd.policy.BasePolicy, cmd.keys[offset], true)
 		if err != nil {
 			// Key not found is NOT an error for batch requests
 			if err.resultCode() == types.KEY_NOT_FOUND_ERROR {
@@ -166,7 +173,18 @@ func (cmd *batchCommandExists) Execute() Error {
 	if len(cmd.batch.offsets) == 1 {
 		return cmd.executeSingle(cmd.client)
 	}
-	return cmd.execute(cmd)
+	if err := cmd.execute(cmd); err != nil {
+		return err
+	}
+	return cmd.serverTimeout()
+}
+
+func (cmd *batchCommandExists) serverTimeout() Error {
+	// After a split retry the clones report their own timeouts.
+	if cmd.splitRetry {
+		return nil
+	}
+	return cmd.serverTimeoutErr
 }
 
 func (cmd *batchCommandExists) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {

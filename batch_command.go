@@ -32,6 +32,7 @@ type batcher interface {
 	setInDoubt(batcher)
 	inDoubt()
 	clearSplitRetry()
+	serverTimeout() Error
 }
 
 type batchCommand struct {
@@ -70,6 +71,11 @@ func (cmd *batchCommand) inDoubt() {
 // than copying the parent.
 func (cmd *batchCommand) clearSplitRetry() {
 	cmd.splitRetry = false
+}
+
+// serverTimeout returns a server TIMEOUT row that completed without failing the stream.
+func (cmd *batchCommand) serverTimeout() Error {
+	return nil
 }
 
 // failFastInDoubt handles a failed split subcommand when partial results are not
@@ -136,6 +142,8 @@ func (cmd *batchCommand) retryBatch(ifc batcher, cluster *Cluster, iteration int
 			if cmd.failFastInDoubt(ifc) {
 				return false, ferr
 			}
+		} else if err := command.serverTimeout(); err != nil {
+			ferr = chainErrors(err, ferr)
 		}
 	}
 

@@ -36,6 +36,8 @@ type batchCommandGet struct {
 	// pointer to the object that's going to be unmarshalled
 	objects      []*reflect.Value
 	objectsFound []bool
+
+	serverTimeoutErr Error
 }
 
 type batchObjectParserIfc interface {
@@ -105,6 +107,7 @@ func (cmd *batchCommandGet) object(index int) *reflect.Value {
 }
 
 func (cmd *batchCommandGet) writeBuffer(ifc command) Error {
+	cmd.serverTimeoutErr = nil
 	if cmd.batch.Node.SupportsBatchAny() {
 		attr := newBatchAttrOpsAttr(cmd.policy, cmd.readAttr, cmd.ops)
 		return cmd.setBatchOperate(cmd.policy, cmd.keys, cmd.batch, cmd.binNames, cmd.ops, attr)
@@ -130,8 +133,8 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 		opCount := int(Buffer.BytesToUint16(cmd.dataBuffer, 20))
 
 		// The only valid server return codes are "ok" and "not found" and "filtered out".
-		// If other return codes are received, then abort the batch.
-		if resultCode != 0 && resultCode != types.KEY_NOT_FOUND_ERROR {
+		// A server TIMEOUT is returned once the stream is drained; other return codes abort the batch.
+		if resultCode != 0 && resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.TIMEOUT {
 			if resultCode == types.FILTERED_OUT {
 				cmd.filteredOutCnt++
 			} else {
@@ -188,6 +191,10 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 					}
 				}
 			}
+		}
+
+		if resultCode == types.TIMEOUT && cmd.serverTimeoutErr == nil {
+			cmd.serverTimeoutErr = cmd.capturedServerError(resultCode)
 		}
 	}
 	return true, nil
@@ -252,11 +259,11 @@ func (cmd *batchCommandGet) executeSingle(client *Client) Error {
 					return newError(types.PARAMETER_ERROR, "Write operations not allowed in batch read").setNode(cmd.node)
 				}
 			}
-			cmd.records[offset], err = client.Operate(cmd.policy.toWritePolicy(), cmd.keys[offset], cmd.ops...)
+			cmd.records[offset], err = client.operate(cmd.policy.toWritePolicy(), cmd.keys[offset], true, cmd.ops...)
 		} else if (cmd.readAttr & _INFO1_NOBINDATA) == _INFO1_NOBINDATA {
-			cmd.records[offset], err = client.GetHeader(&cmd.policy.BasePolicy, cmd.keys[offset])
+			cmd.records[offset], err = client.getHeader(&cmd.policy.BasePolicy, cmd.keys[offset], true)
 		} else {
-			cmd.records[offset], err = client.Get(&cmd.policy.BasePolicy, cmd.keys[offset], cmd.binNames...)
+			cmd.records[offset], err = client.get(&cmd.policy.BasePolicy, cmd.keys[offset], true, cmd.binNames...)
 		}
 		if err != nil {
 			// Key not found is NOT an error for batch requests
@@ -279,7 +286,18 @@ func (cmd *batchCommandGet) Execute() Error {
 	if cmd.objects == nil && len(cmd.batch.offsets) == 1 {
 		return cmd.executeSingle(cmd.client)
 	}
-	return cmd.execute(cmd)
+	if err := cmd.execute(cmd); err != nil {
+		return err
+	}
+	return cmd.serverTimeout()
+}
+
+func (cmd *batchCommandGet) serverTimeout() Error {
+	// After a split retry the clones report their own timeouts.
+	if cmd.splitRetry {
+		return nil
+	}
+	return cmd.serverTimeoutErr
 }
 
 func (cmd *batchCommandGet) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {

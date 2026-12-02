@@ -197,7 +197,7 @@ func (cmd *batchCommandDelete) executeSingle(client *Client) Error {
 
 	for _, offset := range cmd.batch.offsets {
 		key := cmd.keys[offset]
-		res, err := client.Operate(policy, key, DeleteOp())
+		res, err := client.operate(policy, key, true, DeleteOp())
 		cmd.records[offset].setRecord(res)
 		if err != nil {
 			cmd.records[offset].setRawError(err)
