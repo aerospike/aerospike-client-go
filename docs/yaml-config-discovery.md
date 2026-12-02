@@ -320,7 +320,7 @@ receives `merge_policy` and `service`, and the `nat-table` factory receives `on_
 ## Invalid settings
 
 Any of the following makes the whole file invalid. Nothing from it is applied, the
-warning `Ignoring configuration file: <reason>` is logged, and the client starts on the
+warning `Failed to parse <file path>: <reason>` is logged, and the client starts on the
 policy set in code.
 
 - an unknown value of `discovery.provider`, `discovery.merge_policy`, `discovery.execution_mode`,
@@ -341,7 +341,7 @@ policy set in code.
 Example:
 
 ```
-Ignoring configuration file: Invalid translation miss mode `drop`. Valid values are pass_through and strict
+Failed to parse /etc/aerospike/client.yml: Invalid translation miss mode `drop`. Valid values are pass_through and strict
 ```
 
 ## Reload
@@ -355,5 +355,5 @@ that names `dns`, `aws-tags` or a registered provider or translator is ignored u
 client is restarted:
 
 ```
-Ignoring configuration file: static.client.discovery.provider 'dns' is built at client creation; restart the client to apply it
+Failed to parse /etc/aerospike/client.yml: static.client.discovery.provider 'dns' is built at client creation; restart the client to apply it
 ```

@@ -317,7 +317,7 @@ func (dc *DynConfig) initConfig() {
 		if err := validateStaticConfig(loadedConfig, dc.seedCandidateProviderFactories, dc.addressTranslatorFactories); err != nil {
 			// An invalid file is ignored as a whole, like any other bad
 			// file, and re-read on the next config interval.
-			logger.Logger.Warn("Ignoring configuration file: %s", err.Error())
+			logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
 			return
 		}
 		if dc.skipFactoryBuild {
@@ -325,11 +325,11 @@ func (dc *DynConfig) initConfig() {
 			// load only; a running cluster cannot adopt one. A file that
 			// needs a build now is rejected as a whole until a restart.
 			if err := dc.pendingFactoryToBeRegistered(loadedConfig); err != nil {
-				logger.Logger.Warn("Ignoring configuration file: %s", err.Error())
+				logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
 				return
 			}
 		} else if err := dc.registerFactories(loadedConfig); err != nil {
-			logger.Logger.Warn("Ignoring configuration file: %s", err.Error())
+			logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
 			return
 		}
 		dc.config = loadedConfig // Atomically store the config
