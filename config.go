@@ -258,7 +258,7 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 				configPath, providerName = "static.client.discovery.provider", *discovery.Provider
 				provider, buildErr := factory(discovery.Options)
 				if buildErr != nil {
-					return invalidFactory(configPath, providerName, "factory failed: "+buildErr.Error())
+					return invalidFactory(configPath, providerName, "factory failed: "+pluginBuildFailure(buildErr))
 				}
 				if provider == nil {
 					return invalidFactory(configPath, providerName, "factory returned nil")
@@ -273,7 +273,7 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 			configPath, providerName = "static.client.translation.provider", *translation.Provider
 			translator, buildErr := factory(translation.Options)
 			if buildErr != nil {
-				return invalidFactory(configPath, providerName, "factory failed: "+buildErr.Error())
+				return invalidFactory(configPath, providerName, "factory failed: "+pluginBuildFailure(buildErr))
 			}
 			if translator == nil {
 				return invalidFactory(configPath, providerName, "factory returned nil")
@@ -286,6 +286,13 @@ func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
 
 func invalidFactory(configPath, providerName, detail string) Error {
 	return newError(types.PARAMETER_ERROR, "Invalid "+configPath+" value '"+providerName+"': "+detail)
+}
+
+func pluginBuildFailure(err error) string {
+	if ae, ok := err.(*AerospikeError); ok {
+		return ae.msg
+	}
+	return err.Error()
 }
 
 // pendingFactoryToBeRegistered errors if a reload names dns, aws-tags, or a

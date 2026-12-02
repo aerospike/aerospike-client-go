@@ -350,7 +350,7 @@ static:
 	})
 
 	gg.DescribeTable("closes the seed provider it built when the translator factory then fails, and builds the client without the file",
-		func(translatorFactory AddressTranslatorFactory, failure, cause string) {
+		func(translatorFactory AddressTranslatorFactory, failure string) {
 			server, err := newFakeInfoServer()
 			gm.Expect(err).ToNot(gm.HaveOccurred())
 			gg.DeferCleanup(server.close)
@@ -387,22 +387,21 @@ static:
 			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)), "the rejected file's provider was not closed by the time the build returned")
 			gm.Expect(provider.calls.Load()).To(gm.BeZero(), "the rejected file's provider was used")
 			gm.Expect(client.Cluster().ClientPolicy().ConnectionQueueSize).To(gm.Equal(NewClientPolicy().ConnectionQueueSize))
-			gm.Expect(logs.linesNaming(configPath)).To(gm.ContainElement(gm.SatisfyAll(
-				gm.ContainSubstring("Invalid static.client.translation.provider value 'nat-table': "+failure),
-				gm.ContainSubstring(cause))))
+			gm.Expect(logs.linesNaming(configPath)).To(gm.ContainElement(gm.HaveSuffix(
+				"Invalid static.client.translation.provider value 'nat-table': " + failure)))
 
 			client.Close()
 			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)), "client close closed the rejected file's provider again")
 		},
 		gg.Entry("when it returns an error", AddressTranslatorFactory(func(map[string]any) (AddressTranslator, Error) {
 			return nil, newError(types.PARAMETER_ERROR, "no nat table")
-		}), "factory failed: ", "no nat table"),
+		}), "factory failed: no nat table"),
 		gg.Entry("when it returns nil", AddressTranslatorFactory(func(map[string]any) (AddressTranslator, Error) {
 			return nil, nil
-		}), "factory returned nil", "factory returned nil"),
+		}), "factory returned nil"),
 		gg.Entry("when it panics", AddressTranslatorFactory(func(map[string]any) (AddressTranslator, Error) {
 			panic("no nat table")
-		}), "factory failed: no nat table", "no nat table"),
+		}), "factory failed: no nat table"),
 	)
 
 	gg.It("rejects a registered provider that first appears after client creation", func() {

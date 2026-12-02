@@ -209,11 +209,7 @@ func dnsProviderFromConfig(block *dynconfig.DnsConfig) (SeedCandidateProvider, E
 
 	provider, err := NewDnsSeedCandidateProvider(config)
 	if err != nil {
-		detail := err.Error()
-		if ae, ok := err.(*AerospikeError); ok {
-			detail = ae.msg
-		}
-		return nil, newError(types.PARAMETER_ERROR, "Invalid "+dnsConfigPath+": "+detail)
+		return nil, newError(types.PARAMETER_ERROR, "Invalid "+dnsConfigPath+": "+pluginBuildFailure(err))
 	}
 	return provider, nil
 }

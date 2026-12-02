@@ -265,11 +265,7 @@ func awsProviderFromConfig(block *dynconfig.AwsConfig) (SeedCandidateProvider, E
 
 	provider, err := NewAwsEc2TagSeedCandidateProvider(providerConfig)
 	if err != nil {
-		detail := err.Error()
-		if ae, ok := err.(*AerospikeError); ok {
-			detail = ae.msg
-		}
-		return nil, newError(types.PARAMETER_ERROR, "Invalid "+awsConfigPath+": "+detail)
+		return nil, newError(types.PARAMETER_ERROR, "Invalid "+awsConfigPath+": "+pluginBuildFailure(err))
 	}
 	return provider, nil
 }
