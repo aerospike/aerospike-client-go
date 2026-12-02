@@ -40,11 +40,13 @@ const (
 )
 
 // serverTimeoutProxy forwards connections to a node and, when enabled, rewrites
-// every per-record KEY_NOT_FOUND in a message reply into a server TIMEOUT.
+// every per-record KEY_NOT_FOUND (and optionally OK) in a message reply into a
+// server TIMEOUT.
 type serverTimeoutProxy struct {
-	listener net.Listener
-	upstream string
-	rewrite  atomic.Bool
+	listener  net.Listener
+	upstream  string
+	rewrite   atomic.Bool
+	rewriteOK atomic.Bool
 
 	requests     atomic.Int64
 	clientCloses atomic.Int64
@@ -120,7 +122,10 @@ func (proxy *serverTimeoutProxy) forward(from, to net.Conn, fromClient bool) {
 			if fromClient {
 				proxy.requests.Add(1)
 			} else if proxy.rewrite.Load() {
-				rewriteNotFoundToTimeout(body)
+				body = rewriteToTimeout(body, proxy.rewriteOK.Load())
+				var size [8]byte
+				binary.BigEndian.PutUint64(size[:], uint64(len(body)))
+				copy(header[2:], size[2:])
 			}
 		}
 
@@ -130,25 +135,43 @@ func (proxy *serverTimeoutProxy) forward(from, to net.Conn, fromClient bool) {
 	}
 }
 
-// rewriteNotFoundToTimeout walks the record headers of a single reply or a
-// batch stream and flips KEY_NOT_FOUND to TIMEOUT.
-func rewriteNotFoundToTimeout(body []byte) {
-	for offset := 0; offset+msgHeaderSize <= len(body); {
-		info3 := body[offset+3]
-		if info3&info3Last != 0 {
-			return
-		}
-		if types.ResultCode(body[offset+5]) == types.KEY_NOT_FOUND_ERROR {
-			body[offset+5] = byte(types.TIMEOUT)
-		}
+// rewriteToTimeout walks the record headers of a single reply or a batch
+// stream and turns KEY_NOT_FOUND, and OK when includeOK is set, into TIMEOUT.
+// A rewritten row loses its ops, as a real server TIMEOUT row has none.
+func rewriteToTimeout(body []byte, includeOK bool) []byte {
+	out := make([]byte, 0, len(body))
+	offset := 0
+	for offset+msgHeaderSize <= len(body) {
+		rowStart := offset
+		header := body[offset : offset+msgHeaderSize]
+		code := types.ResultCode(header[5])
+		last := header[3]&info3Last != 0
+		fields := int(binary.BigEndian.Uint16(header[18:]))
+		ops := int(binary.BigEndian.Uint16(header[20:]))
 
-		fields := int(binary.BigEndian.Uint16(body[offset+18:]))
-		ops := int(binary.BigEndian.Uint16(body[offset+20:]))
 		offset += msgHeaderSize
-		for i := 0; i < fields+ops && offset+4 <= len(body); i++ {
+		for i := 0; i < fields; i++ {
 			offset += 4 + int(binary.BigEndian.Uint32(body[offset:]))
 		}
+		fieldsEnd := offset
+		for i := 0; i < ops; i++ {
+			offset += 4 + int(binary.BigEndian.Uint32(body[offset:]))
+		}
+
+		if !last && (code == types.KEY_NOT_FOUND_ERROR || (includeOK && code == types.OK)) {
+			rewritten := append([]byte(nil), header...)
+			rewritten[5] = byte(types.TIMEOUT)
+			binary.BigEndian.PutUint16(rewritten[20:], 0)
+			out = append(out, rewritten...)
+			out = append(out, body[rowStart+msgHeaderSize:fieldsEnd]...)
+		} else {
+			out = append(out, body[rowStart:offset]...)
+		}
+		if last {
+			break
+		}
 	}
+	return append(out, body[offset:]...)
 }
 
 func (proxy *serverTimeoutProxy) close() {
@@ -158,6 +181,25 @@ func (proxy *serverTimeoutProxy) close() {
 	for _, conn := range proxy.conns {
 		conn.Close()
 	}
+}
+
+const serverTimeoutUDFBody = `function noop(rec)
+  return 1
+end
+`
+
+var serverTimeoutUDFOnce sync.Once
+
+func ensureServerTimeoutUDF() {
+	serverTimeoutUDFOnce.Do(func() {
+		t, err := client.RegisterUDF(nil, []byte(serverTimeoutUDFBody), "server_timeout_udf.lua", as.LUA)
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gm.Expect(<-t.OnComplete()).ToNot(gm.HaveOccurred())
+	})
+}
+
+type serverTimeoutObject struct {
+	Value int `as:"value"`
 }
 
 var _ = gg.Describe("Server TIMEOUT on batch records", func() {
@@ -195,18 +237,24 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 	}
 
 	// runs op with TIMEOUT injection and checks it was sent once and kept its connection
-	expectOneRequestNoClose := func(op func()) {
+	expectOneRequestNoCloseRewriting := func(includeOK bool, op func()) {
 		requests := proxy.requests.Load()
 		closes := proxy.clientCloses.Load()
 
+		proxy.rewriteOK.Store(includeOK)
 		proxy.rewrite.Store(true)
 		op()
 		proxy.rewrite.Store(false)
+		proxy.rewriteOK.Store(false)
 
 		// let a client-side close reach the proxy
 		time.Sleep(200 * time.Millisecond)
 		gm.Expect(proxy.requests.Load()-requests).To(gm.Equal(int64(1)), "the command was retried")
 		gm.Expect(proxy.clientCloses.Load()-closes).To(gm.BeZero(), "a connection was closed")
+	}
+
+	expectOneRequestNoClose := func(op func()) {
+		expectOneRequestNoCloseRewriting(false, op)
 	}
 
 	expectServerTimeout := func(err as.Error) {
@@ -273,6 +321,64 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 				_, err := pclient.BatchExists(batchPolicy(), keys)
 				expectServerTimeout(err)
 			})
+		})
+
+		gg.It("BatchGetOperate must return the server TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {
+			keys := missingKeys(count)
+			expectOneRequestNoClose(func() {
+				_, err := pclient.BatchGetOperate(batchPolicy(), keys, as.GetOp())
+				expectServerTimeout(err)
+			})
+		})
+
+		gg.It("BatchGetHeader must return the server TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {
+			keys := missingKeys(count)
+			expectOneRequestNoClose(func() {
+				_, err := pclient.BatchGetHeader(batchPolicy(), keys)
+				expectServerTimeout(err)
+			})
+		})
+
+		gg.It("BatchGetObjects must return the server TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {
+			keys := missingKeys(count)
+			objects := make([]any, count)
+			for i := range objects {
+				objects[i] = &serverTimeoutObject{}
+			}
+			expectOneRequestNoClose(func() {
+				_, err := pclient.BatchGetObjects(batchPolicy(), keys, objects)
+				expectServerTimeout(err)
+			})
+		})
+
+		gg.It("BatchDelete must mark each record TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {
+			keys := missingKeys(count)
+			var records []*as.BatchRecord
+			expectOneRequestNoClose(func() {
+				var err as.Error
+				records, err = pclient.BatchDelete(batchPolicy(), nil, keys)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+			})
+			gm.Expect(records).To(gm.HaveLen(count))
+			for _, rec := range records {
+				gm.Expect(rec.ResultCode).To(gm.Equal(types.TIMEOUT))
+			}
+		})
+
+		gg.It("BatchExecute must mark each record TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {
+			ensureServerTimeoutUDF()
+			keys := missingKeys(count)
+			var records []*as.BatchRecord
+			// a UDF on a missing record succeeds, so turn its OK rows into TIMEOUT
+			expectOneRequestNoCloseRewriting(true, func() {
+				var err as.Error
+				records, err = pclient.BatchExecute(batchPolicy(), nil, keys, "server_timeout_udf", "noop")
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+			})
+			gm.Expect(records).To(gm.HaveLen(count))
+			for _, rec := range records {
+				gm.Expect(rec.ResultCode).To(gm.Equal(types.TIMEOUT))
+			}
 		})
 
 		gg.It("BatchOperate must mark each record TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {

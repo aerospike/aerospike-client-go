@@ -97,7 +97,7 @@ func (cmd *batchCommandDelete) parseRecordResults(ifc command, receiveSize int) 
 		cmd.applyErrorDetail(cmd.records[batchIndex])
 
 		// The only valid server return codes are "ok" and "not found" and "filtered out".
-		// If other return codes are received, then abort the batch.
+		// A server TIMEOUT is recorded on the row; other return codes abort the batch.
 		if resultCode != 0 {
 			if resultCode != types.KEY_NOT_FOUND_ERROR {
 				if resultCode == types.FILTERED_OUT {
@@ -105,7 +105,7 @@ func (cmd *batchCommandDelete) parseRecordResults(ifc command, receiveSize int) 
 				}
 			}
 
-			if resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.FILTERED_OUT {
+			if resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.FILTERED_OUT && resultCode != types.TIMEOUT {
 				return false, cmd.capturedServerError(resultCode)
 			}
 		}
