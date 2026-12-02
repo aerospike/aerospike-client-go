@@ -415,7 +415,7 @@ static:
 		expectFileDropped(config, policy)
 		gm.Expect(providerCalls.Load()).To(gm.BeZero())
 		gm.Expect(translatorCalls.Load()).To(gm.BeZero())
-		err := config.pendingFactoryToBeRegistered(config.configProvider.LoadConfig(""))
+		err := config.pluginAtCreationOnly(config.configProvider.LoadConfig(""))
 		gm.Expect(err).To(gm.HaveOccurred())
 		gm.Expect(err.Error()).To(gm.ContainSubstring("restart the client to apply it"))
 	})

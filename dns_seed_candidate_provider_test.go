@@ -406,7 +406,7 @@ static:
 		config.initConfig()
 
 		expectFileDropped(config, policy)
-		err := config.pendingFactoryToBeRegistered(config.configProvider.LoadConfig(""))
+		err := config.pluginAtCreationOnly(config.configProvider.LoadConfig(""))
 		gm.Expect(err).To(gm.HaveOccurred())
 		gm.Expect(err.Error()).To(gm.ContainSubstring("restart the client to apply it"))
 	})

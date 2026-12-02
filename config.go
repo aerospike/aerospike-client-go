@@ -295,10 +295,11 @@ func pluginBuildFailure(err error) string {
 	return err.Error()
 }
 
-// pendingFactoryToBeRegistered errors if a reload names dns, aws-tags, or a
-// registered factory this client did not build at NewClient. static uses
-// constructor seeds. Built-in translators are reapplied from the file.
-func (dc *DynConfig) pendingFactoryToBeRegistered(config *dynconfig.Config) Error {
+// pluginAtCreationOnly fails a reloaded file that names dns, aws-tags, or a
+// registered factory this client did not build at creation; only a restart
+// builds it. static uses constructor seeds. Built-in translators are reapplied
+// from the file.
+func (dc *DynConfig) pluginAtCreationOnly(config *dynconfig.Config) Error {
 	if config.Static == nil || config.Static.Client == nil {
 		return nil
 	}
@@ -345,7 +346,7 @@ func (dc *DynConfig) initConfig() {
 			// A registered provider is built during the client creation
 			// load only; a running cluster cannot adopt one. A file that
 			// needs a build now is rejected as a whole until a restart.
-			if err := dc.pendingFactoryToBeRegistered(loadedConfig); err != nil {
+			if err := dc.pluginAtCreationOnly(loadedConfig); err != nil {
 				logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
 				return
 			}
