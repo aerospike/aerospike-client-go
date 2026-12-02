@@ -27,7 +27,8 @@ type batchCommandExists struct {
 	keys        []*Key
 	existsArray []bool
 
-	serverTimeoutErr Error
+	// server TIMEOUT per key, shared with split-retry clones; the last attempt for a key wins
+	serverTimeouts []Error
 }
 
 func newBatchCommandExists(
@@ -49,8 +50,9 @@ func newBatchCommandExists(
 			policy:           policy,
 			batch:            batch,
 		},
-		keys:        keys,
-		existsArray: existsArray,
+		keys:           keys,
+		existsArray:    existsArray,
+		serverTimeouts: make([]Error, len(keys)),
 	}
 	return res
 }
@@ -64,7 +66,6 @@ func (cmd *batchCommandExists) cloneBatchCommand(batch *batchNode) batcher {
 }
 
 func (cmd *batchCommandExists) writeBuffer(ifc command) Error {
-	cmd.serverTimeoutErr = nil
 	if cmd.batch.Node.SupportsBatchAny() {
 		attr := newBatchAttr(cmd.policy, _INFO1_READ|_INFO1_NOBINDATA)
 		return cmd.setBatchOperate(cmd.policy, cmd.keys, cmd.batch, nil, nil, attr)
@@ -110,15 +111,17 @@ func (cmd *batchCommandExists) parseRecordResults(ifc command, receiveSize int) 
 			}
 		}
 
-		if resultCode == types.TIMEOUT && cmd.serverTimeoutErr == nil {
-			cmd.serverTimeoutErr = cmd.capturedServerError(resultCode)
-		}
-
 		info3 := cmd.dataBuffer[3]
 
 		// If cmd is the end marker of the response, do not proceed further
 		if (int(info3) & _INFO3_LAST) == _INFO3_LAST {
 			return false, nil
+		}
+
+		if resultCode == types.TIMEOUT {
+			cmd.serverTimeouts[batchIndex] = cmd.capturedServerError(resultCode)
+		} else {
+			cmd.serverTimeouts[batchIndex] = nil
 		}
 
 		// Aggregate metrics
@@ -176,15 +179,12 @@ func (cmd *batchCommandExists) Execute() Error {
 	if err := cmd.execute(cmd); err != nil {
 		return err
 	}
-	return cmd.serverTimeout()
-}
-
-func (cmd *batchCommandExists) serverTimeout() Error {
-	// After a split retry the clones report their own timeouts.
-	if cmd.splitRetry {
-		return nil
+	for _, offset := range cmd.batch.offsets {
+		if err := cmd.serverTimeouts[offset]; err != nil {
+			return err
+		}
 	}
-	return cmd.serverTimeoutErr
+	return nil
 }
 
 func (cmd *batchCommandExists) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {

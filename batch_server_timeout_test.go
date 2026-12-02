@@ -198,10 +198,6 @@ func ensureServerTimeoutUDF() {
 	})
 }
 
-type serverTimeoutObject struct {
-	Value int `as:"value"`
-}
-
 var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 
 	var ns = *namespace
@@ -340,14 +336,12 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 		})
 
 		gg.It("BatchGetObjects must return the server TIMEOUT without a retry or a closed connection for "+strconv.Itoa(count)+" record(s)", func() {
-			keys := missingKeys(count)
-			objects := make([]any, count)
-			for i := range objects {
-				objects[i] = &serverTimeoutObject{}
+			if !batchGetObjectsSupported {
+				gg.Skip("BatchGetObjects needs reflection")
 			}
+			keys := missingKeys(count)
 			expectOneRequestNoClose(func() {
-				_, err := pclient.BatchGetObjects(batchPolicy(), keys, objects)
-				expectServerTimeout(err)
+				expectServerTimeout(batchGetObjectsForServerTimeout(pclient, batchPolicy(), keys))
 			})
 		})
 
@@ -448,6 +442,8 @@ var _ = gg.Describe("Server TIMEOUT on batch records", func() {
 		policy.SocketTimeout = 2 * time.Second
 		policy.MaxRetries = 2
 		policy.SleepBetweenRetries = 0
+		// AP read retries move to the next replica, which is not behind the proxy
+		policy.ReplicaPolicy = as.MASTER
 
 		requests := proxy.requests.Load()
 		closes := proxy.clientCloses.Load()

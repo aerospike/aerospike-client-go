@@ -37,7 +37,8 @@ type batchCommandGet struct {
 	objects      []*reflect.Value
 	objectsFound []bool
 
-	serverTimeoutErr Error
+	// server TIMEOUT per key, shared with split-retry clones; the last attempt for a key wins
+	serverTimeouts []Error
 }
 
 type batchObjectParserIfc interface {
@@ -80,11 +81,12 @@ func newBatchCommandGet(
 			policy:           policy,
 			batch:            batch,
 		},
-		keys:     keys,
-		ops:      ops,
-		binNames: binNames,
-		records:  records,
-		readAttr: readAttr,
+		keys:           keys,
+		ops:            ops,
+		binNames:       binNames,
+		records:        records,
+		readAttr:       readAttr,
+		serverTimeouts: make([]Error, len(keys)),
 	}
 	res.txn = policy.Txn
 	return res
@@ -107,7 +109,6 @@ func (cmd *batchCommandGet) object(index int) *reflect.Value {
 }
 
 func (cmd *batchCommandGet) writeBuffer(ifc command) Error {
-	cmd.serverTimeoutErr = nil
 	if cmd.batch.Node.SupportsBatchAny() {
 		attr := newBatchAttrOpsAttr(cmd.policy, cmd.readAttr, cmd.ops)
 		return cmd.setBatchOperate(cmd.policy, cmd.keys, cmd.batch, cmd.binNames, cmd.ops, attr)
@@ -193,8 +194,10 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 			}
 		}
 
-		if resultCode == types.TIMEOUT && cmd.serverTimeoutErr == nil {
-			cmd.serverTimeoutErr = cmd.capturedServerError(resultCode)
+		if resultCode == types.TIMEOUT {
+			cmd.serverTimeouts[batchIndex] = cmd.capturedServerError(resultCode)
+		} else {
+			cmd.serverTimeouts[batchIndex] = nil
 		}
 	}
 	return true, nil
@@ -289,15 +292,12 @@ func (cmd *batchCommandGet) Execute() Error {
 	if err := cmd.execute(cmd); err != nil {
 		return err
 	}
-	return cmd.serverTimeout()
-}
-
-func (cmd *batchCommandGet) serverTimeout() Error {
-	// After a split retry the clones report their own timeouts.
-	if cmd.splitRetry {
-		return nil
+	for _, offset := range cmd.batch.offsets {
+		if err := cmd.serverTimeouts[offset]; err != nil {
+			return err
+		}
 	}
-	return cmd.serverTimeoutErr
+	return nil
 }
 
 func (cmd *batchCommandGet) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {
