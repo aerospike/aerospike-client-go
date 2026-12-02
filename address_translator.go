@@ -74,10 +74,12 @@ type Endpoint struct {
 // happens on a miss. A translator may additionally implement
 // ClusterViewChangeObserver.
 //
-// A translator that holds resources implements io.Closer. The client calls
-// Close once after every other call has returned: when the client closes, or
-// when the client fails to build. An error or panic from Close is logged. A
-// Close without an error result is never called; declare
+// A translator that holds resources implements io.Closer. The client calls Close
+// once, after its last call to the translator has returned. That happens when the
+// client closes, when client creation fails, or when the client rejects the
+// configuration file that named the translator. In the last case the translator was
+// never used and the client keeps running. An error or panic from Close is
+// logged. A Close without an error result is never called; declare
 // var _ io.Closer = (*myTranslator)(nil) so the build checks the signature.
 type AddressTranslator interface {
 	Translate(advertised Endpoint) (translated Host, ok bool)

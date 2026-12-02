@@ -34,10 +34,12 @@ type SeedCandidateContext struct {
 // SeedCandidateProvider supplies bootstrap and re-seed hosts. It does not
 // define cluster membership. Nodes come from the server's peers lists.
 //
-// A provider that holds resources implements io.Closer. The client calls
-// Close once after every other call has returned: when the client closes, or
-// when the client fails to build. An error or panic from Close is logged. A
-// Close without an error result is never called; declare
+// A provider that holds resources implements io.Closer. The client calls Close
+// once, after its last call to the provider has returned. That happens when the
+// client closes, when client creation fails, or when the client rejects the
+// configuration file that named the provider. In the last case the provider was
+// never used and the client keeps running. An error or panic from Close is
+// logged. A Close without an error result is never called; declare
 // var _ io.Closer = (*myProvider)(nil) so the build checks the signature.
 type SeedCandidateProvider interface {
 	// RefreshSeedCandidates returns seed candidates in preference order.

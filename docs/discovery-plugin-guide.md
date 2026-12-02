@@ -78,8 +78,10 @@ the factory, so that `Translate` only reads them. See
 
 The client owns each provider and translator it was created with:
 
-- `Close` is called once, after every other call to that plugin has returned: when the
-  client closes, or when client creation fails.
+- `Close` is called once, after the client's last call to the plugin has returned. That happens
+  when the client closes, when client creation fails, or when the client rejects the
+  configuration file that named the plugin. In the last case the plugin was never used and the
+  client keeps running.
 - An error or panic from `Close` is logged at warning level and not returned.
 - A plugin shared by several clients is closed by each of them.
 - A plugin set in code and replaced by the YAML file is not closed. The replacement is logged
@@ -128,7 +130,7 @@ it also wakes the refresh goroutine without waiting for it, at most once per
 | `RefreshSeedCandidates` | Not periodic: the goroutine that creates the client | Once, at client creation | Return quickly; client creation waits for it. |
 | `RefreshSeedCandidates` | `tend` mode, periodic: the goroutine that creates the client, then the tend goroutine | At client creation, then every `DiscoveryRefreshInterval / TendInterval` tends | In-memory work, or I/O bounded by `DiscoveryTendRefreshDeadline`. |
 | `NeedsPeriodicRefresh`, `SupportsDeadline` | The goroutine that creates the client | At client creation | Return a constant. |
-| `Close` | The refresh goroutine as it exits, when one runs; otherwise the goroutine that closes the client, or the one that creates it when creation fails | Once, after the last refresh has returned. `Client.Close` waits at most `DiscoveryRefreshTimeout` for the refresh goroutine. | Release resources. |
+| `Close` | The refresh goroutine as it exits, when one runs; otherwise the goroutine that closes the client; the one that creates it when creation fails or when it rejects the configuration file | Once, after the last refresh has returned. `Client.Close` waits at most `DiscoveryRefreshTimeout` for the refresh goroutine. | Release resources. |
 
 `AddressTranslator`:
 
@@ -136,7 +138,7 @@ it also wakes the refresh goroutine without waiting for it, at most once per
 | --- | --- | --- | --- |
 | `Translate` | The goroutine that creates the client while it seeds the cluster, then the tend goroutine | For every advertised address: when a seed is validated, and when a node's peers list changes | In-memory lookup only. No locks, no I/O, no DNS resolution. Target p99 under 1 ms. |
 | `OnClusterViewChanged` | The tend goroutine | When a tend changes the node set or an advertised address; `viewChange` increases by 1 each time | In-memory only. A panic is logged at warning level and does not stop the tend. |
-| `Close` | The goroutine that closes the client, after tend has stopped; the one that creates it when creation fails | Once, after every other call has returned | Release resources. |
+| `Close` | The goroutine that closes the client, after tend has stopped; the one that creates it when creation fails or when it rejects the configuration file | Once, after every other call has returned | Release resources. |
 
 ## Writing a provider
 
