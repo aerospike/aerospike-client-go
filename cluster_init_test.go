@@ -118,6 +118,9 @@ var _ = gg.Describe("Cluster initialization", func() {
 	var cpolicy as.ClientPolicy
 
 	gg.BeforeEach(func() {
+		if *UseServicesAlternate {
+			gg.Skip("the proxy is bypassed when nodes are reached at their alternate addresses")
+		}
 		target := dbHosts[0].String()
 		// Each info request on the tend connection still finishes within ClientPolicy.Timeout,
 		// but the initial tend needs at least two of them in sequence.
@@ -134,6 +137,9 @@ var _ = gg.Describe("Cluster initialization", func() {
 	})
 
 	gg.AfterEach(func() {
+		if *UseServicesAlternate {
+			return
+		}
 		proxy.listener.Close()
 	})
 
