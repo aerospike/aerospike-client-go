@@ -16,6 +16,7 @@ package main
 
 import (
 	"log"
+	"math"
 	"strconv"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
@@ -31,8 +32,8 @@ const (
 // vector into a bin with a read expression, then keeps the k best by that bin
 // (KNN = ORDER BY distance LIMIT k).
 func runQueryVectorKNN() error {
-	// Record i holds the vector (i, i, i, i), so the neighbours are easy to
-	// check by eye.
+	// Record i holds the vector (i, i, i, i) in "vec", and in "dir" a unit
+	// vector at i*10 degrees, so the neighbours are easy to check by eye.
 	for i := 0; i < knnRecords; i++ {
 		key, err := as.NewKey(ns, set, "knnkey"+strconv.Itoa(i))
 		if err != nil {
@@ -42,25 +43,41 @@ func runQueryVectorKNN() error {
 		if err != nil {
 			return err
 		}
-		if err := client.PutBins(nil, key, as.NewBin("id", i), as.NewBin("vec", vector)); err != nil {
+		unitVector, err := as.NewVectorFloat32(unitVectorAt(float64(i * 10)))
+		if err != nil {
+			return err
+		}
+		if err := client.PutBins(nil, key, as.NewBin("id", i), as.NewBin("vec", vector), as.NewBin("dir", unitVector)); err != nil {
 			return err
 		}
 	}
 
 	// Squared Euclidean distance: smaller is nearer, so ascending.
 	// Nearest to (7.3, 7.3, 7.3, 7.3) are ids 7, 8, 6, 9, 5.
-	if err := queryNearest(as.VectorEuclideanSquared, []float32{7.3, 7.3, 7.3, 7.3}, as.OrderAsc); err != nil {
+	if err := queryNearest("vec", as.VectorEuclideanSquared, []float32{7.3, 7.3, 7.3, 7.3}, as.OrderAsc); err != nil {
 		return err
 	}
 
 	// Dot product: larger is better, so descending.
 	// Largest with (1, 1, 1, 1) are ids 19, 18, 17, 16, 15.
-	return queryNearest(as.VectorDotProduct, []float32{1, 1, 1, 1}, as.OrderDesc)
+	if err := queryNearest("vec", as.VectorDotProduct, []float32{1, 1, 1, 1}, as.OrderDesc); err != nil {
+		return err
+	}
+
+	// Cosine similarity: larger is more similar, so descending.
+	// Closest in angle to 72 degrees are ids 7, 8, 6, 9, 5.
+	return queryNearest("dir", as.VectorCosineSimilarity, unitVectorAt(72), as.OrderDesc)
 }
 
-// queryNearest projects the distance to query into "dist" and returns the
-// knnTopK best records, best first.
-func queryNearest(distance as.VectorDistanceMetric, query []float32, direction as.OrderDirection) error {
+// unitVectorAt returns the 2-dimension unit vector at angle degrees.
+func unitVectorAt(degrees float64) []float32 {
+	radians := degrees * math.Pi / 180
+	return []float32{float32(math.Cos(radians)), float32(math.Sin(radians))}
+}
+
+// queryNearest projects the distance between query and binName into "dist"
+// and returns the knnTopK best records, best first.
+func queryNearest(binName string, distance as.VectorDistanceMetric, query []float32, direction as.OrderDirection) error {
 	queryVector, err := as.NewVectorFloat32(query)
 	if err != nil {
 		return err
@@ -69,7 +86,7 @@ func queryNearest(distance as.VectorDistanceMetric, query []float32, direction a
 	statement := as.NewStatement(ns, set)
 	statement.Operations = []*as.Operation{
 		as.ExpReadOp("dist",
-			as.ExpVectorDistance(distance, queryVector, as.ExpVectorBin("vec")),
+			as.ExpVectorDistance(distance, queryVector, as.ExpVectorBin(binName)),
 			as.ExpReadFlagDefault),
 		as.GetBinOp("id"),
 	}

@@ -18,6 +18,7 @@ package fixtures
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -430,21 +431,25 @@ func QueryVectorKNN() Fixture {
 	return Fixture{
 		Setup:   func() error { return DeleteKeys(keys...) },
 		Cleanup: func() error { return DeleteKeys(keys...) },
-		// Record i holds (i, i, i, i): nearest to (7.3, ...) by squared
-		// Euclidean distance are 7, 8, 6, 9, 5; largest dot product with
-		// (1, ...) are 19 down to 15.
+		// Record i holds (i, i, i, i) in "vec": nearest to (7.3, ...) by
+		// squared Euclidean distance are 7, 8, 6, 9, 5; largest dot product
+		// with (1, ...) are 19 down to 15. "dir" holds a unit vector at i*10
+		// degrees: most similar by cosine to 72 degrees are 7, 8, 6, 9, 5.
 		Validate: func() error {
+			radians := 72 * math.Pi / 180
 			checks := []struct {
+				binName   string
 				distance  as.VectorDistanceMetric
 				query     []float32
 				direction as.OrderDirection
 				want      []int
 			}{
-				{as.VectorEuclideanSquared, []float32{7.3, 7.3, 7.3, 7.3}, as.OrderAsc, []int{7, 8, 6, 9, 5}},
-				{as.VectorDotProduct, []float32{1, 1, 1, 1}, as.OrderDesc, []int{19, 18, 17, 16, 15}},
+				{"vec", as.VectorEuclideanSquared, []float32{7.3, 7.3, 7.3, 7.3}, as.OrderAsc, []int{7, 8, 6, 9, 5}},
+				{"vec", as.VectorDotProduct, []float32{1, 1, 1, 1}, as.OrderDesc, []int{19, 18, 17, 16, 15}},
+				{"dir", as.VectorCosineSimilarity, []float32{float32(math.Cos(radians)), float32(math.Sin(radians))}, as.OrderDesc, []int{7, 8, 6, 9, 5}},
 			}
 			for _, check := range checks {
-				got, err := queryNearestIDs(check.distance, check.query, check.direction, len(check.want))
+				got, err := queryNearestIDs(check.binName, check.distance, check.query, check.direction, len(check.want))
 				if err != nil {
 					return err
 				}
@@ -457,9 +462,10 @@ func QueryVectorKNN() Fixture {
 	}
 }
 
-// queryNearestIDs returns the ids of the k records whose "vec" bin is nearest
-// to query, best first, through a Top-K query on the projected distance.
-func queryNearestIDs(distance as.VectorDistanceMetric, query []float32, direction as.OrderDirection, k int) ([]int, error) {
+// queryNearestIDs returns the ids of the k records whose binName vector is
+// nearest to query, best first, through a Top-K query on the projected
+// distance.
+func queryNearestIDs(binName string, distance as.VectorDistanceMetric, query []float32, direction as.OrderDirection, k int) ([]int, error) {
 	queryVector, err := as.NewVectorFloat32(query)
 	if err != nil {
 		return nil, err
@@ -468,7 +474,7 @@ func queryNearestIDs(distance as.VectorDistanceMetric, query []float32, directio
 	statement := as.NewStatement(namespace, set)
 	statement.Operations = []*as.Operation{
 		as.ExpReadOp("dist",
-			as.ExpVectorDistance(distance, queryVector, as.ExpVectorBin("vec")),
+			as.ExpVectorDistance(distance, queryVector, as.ExpVectorBin(binName)),
 			as.ExpReadFlagDefault),
 		as.GetBinOp("id"),
 	}
