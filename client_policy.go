@@ -822,6 +822,16 @@ func (policy *ClientPolicy) patchDynamic(dynConfig *DynConfig) *ClientPolicy {
 	}
 }
 
+const defaultIdleTimeout = 55 * time.Second
+
+func (cp *ClientPolicy) withRuntimeLimits() *ClientPolicy {
+	policy := cp.ensureErrorRates()
+	if policy.IdleTimeout <= 0 {
+		policy.IdleTimeout = defaultIdleTimeout
+	}
+	return policy
+}
+
 // maxErrorRate is the maximum number of errors allowed in a window
 // errorRateWindow is the time window in which the errors are counted
 // The value for maxErrorRate has to fall within the ratio of errorRateWindow:maxErrorRate, where the ratio is set to be 1:100.

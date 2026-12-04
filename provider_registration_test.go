@@ -119,14 +119,19 @@ func writeConfigFile(configPath, yamlText string) {
 	gm.Expect(os.WriteFile(configPath, []byte("version: 1.2.0\n"+yamlText), 0o600)).To(gm.Succeed())
 }
 
-// newClientFromConfigFile writes yamlText as the client's configuration file
-// and builds a connected client on server. It returns the file's path.
-func newClientFromConfigFile(policy *ClientPolicy, server *fakeInfoServer, yamlText string) (*Client, string) {
+func useConfigFile(yamlText string) string {
 	configPath := filepath.Join(gg.GinkgoT().TempDir(), "client.yaml")
 	writeConfigFile(configPath, yamlText)
 	originalConfigURL := AEROSPIKE_CLIENT_CONFIG_URL
 	AEROSPIKE_CLIENT_CONFIG_URL = configPath
 	gg.DeferCleanup(func() { AEROSPIKE_CLIENT_CONFIG_URL = originalConfigURL })
+	return configPath
+}
+
+// newClientFromConfigFile writes yamlText as the client's configuration file
+// and builds a connected client on server. It returns the file's path.
+func newClientFromConfigFile(policy *ClientPolicy, server *fakeInfoServer, yamlText string) (*Client, string) {
+	configPath := useConfigFile(yamlText)
 
 	policy.FailIfNotConnected = true
 	policy.Timeout = 2 * time.Second

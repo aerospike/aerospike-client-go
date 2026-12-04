@@ -173,7 +173,7 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 
 	// Set a default Idle Timeout for the connection
 	if loadedPolicy.IdleTimeout <= 0 {
-		loadedPolicy.IdleTimeout = 55 * time.Second
+		loadedPolicy.IdleTimeout = defaultIdleTimeout
 	}
 
 	newCluster = &Cluster{

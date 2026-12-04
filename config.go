@@ -372,7 +372,7 @@ func (dc *DynConfig) updateCachedPolicies() {
 	// It is used to ensure that the policies are updated when the config changes.
 
 	if dc.client != nil {
-		dc.hydrateStaticPolicyFromConfig()
+		// Static settings were applied at creation and are kept in the policy in use.
 		dc.hydrateDynamicPolicyFromConfig()
 	} else {
 		panic(fmt.Errorf("Client is not set in DynConfig, cannot update cached policies"))
@@ -402,24 +402,19 @@ func (dc *DynConfig) hydrateDynamicPolicyFromConfig() {
 }
 
 func (dc *DynConfig) generateStaticClientPolicy() *ClientPolicy {
-	policy := NewClientPolicy()
-
-	policy = policy.mapStatic(dc)
-
-	return policy
+	return dc.clientPolicyInUse().mapStatic(dc).withRuntimeLimits()
 }
 
 func (dc *DynConfig) generateDynamicClientPolicy() *ClientPolicy {
-	// Loading current client policy since static fields are set at init time
-	// We need to merge and preserve static and dynamic values.
-	policy := (*dc.client.dynDefaultClientPolicy).Load()
-	if policy == nil {
-		policy = NewClientPolicy()
+	return dc.clientPolicyInUse().mapDynamic(dc).withRuntimeLimits()
+}
+
+// clientPolicyInUse returns a copy of the cluster's policy so a reload never changes it.
+func (dc *DynConfig) clientPolicyInUse() *ClientPolicy {
+	if policy := (*dc.client.dynDefaultClientPolicy).Load(); policy != nil {
+		return policy.copy()
 	}
-
-	policy = policy.mapDynamic(dc)
-
-	return policy
+	return NewClientPolicy()
 }
 
 func (dc *DynConfig) generateDynamicWritePolicy() *WritePolicy {
