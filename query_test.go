@@ -1389,7 +1389,7 @@ var _ = gg.Describe("Query Top-K", func() {
 			}
 		})
 
-		gg.It("ranks a record whose distance can't be computed last, or fails the query without EvalNoFail", func() {
+		gg.It("ranks a record whose distance can't be computed last, or leaves it out without EvalNoFail", func() {
 			for id, bins := range map[int]as.BinMap{
 				99:  {"emb": mustVector(as.NewVectorFloat32([]float32{0, 9, 0}))},
 				100: {"other": 1},
@@ -1433,9 +1433,37 @@ var _ = gg.Describe("Query Top-K", func() {
 			gm.Expect(withEvalNoFail[:len(nearestFirst)]).To(gm.Equal(nearestFirst))
 			gm.Expect(withEvalNoFail[len(nearestFirst):]).To(gm.Equal([]any{nil, nil}))
 
-			_, err = distances(as.ExpReadFlagDefault)
-			gm.Expect(err).To(gm.HaveOccurred())
-			gm.Expect(err.Matches(ast.OP_NOT_APPLICABLE)).To(gm.BeTrue(), err.Error())
+			withDefault, err := distances(as.ExpReadFlagDefault)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(withDefault).To(gm.Equal(nearestFirst))
+		})
+
+		gg.It("fills the top k with the next records when a projected operation fails on a top-ranked record", func() {
+			// Record 1 (score 90) holds an integer in "l", so ListSizeOp fails
+			// on it with BIN_TYPE_ERROR; every other record holds a list.
+			for id, key := range keyByID {
+				var list any = []any{id}
+				if id == 1 {
+					list = id
+				}
+				gm.Expect(client.PutBins(nil, key, as.NewBin("l", list))).To(gm.Succeed())
+			}
+
+			statement := topK(as.OrderDesc, 3)
+			statement.Operations = []*as.Operation{as.GetBinOp("id"), as.GetBinOp("score"), as.ListSizeOp("l")}
+
+			recordset, err := client.Query(nil, statement)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			var ids, scores []any
+			for result := range recordset.Results() {
+				gm.Expect(result.Err).ToNot(gm.HaveOccurred())
+				ids = append(ids, result.Record.Bins["id"])
+				scores = append(scores, result.Record.Bins["score"])
+			}
+
+			gm.Expect(scores).To(gm.Equal([]any{90, 70, 70}))
+			gm.Expect(ids[0]).To(gm.Equal(3))
+			gm.Expect(ids[1:]).To(gm.ConsistOf(2, 7))
 		})
 
 		gg.It("ranks a query sent with a short-query hint", func() {
@@ -2672,6 +2700,9 @@ var _ = gg.Describe("Query run-time limits", func() {
 			)
 			if len(client.GetNodes()) != 1 {
 				gg.Skip("the proxy fronts a single node")
+			}
+			if tlsConfig != nil {
+				gg.Skip("the proxy finds the query's connection by its plain message header, which TLS encrypts")
 			}
 			setRunTimeLimit(0)
 

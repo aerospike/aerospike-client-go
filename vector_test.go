@@ -1146,7 +1146,7 @@ var _ = gg.Describe("Vector Test", func() {
 				}
 			})
 
-			gg.It("ranks a +Inf distance as the largest value and fails a Top-K query on a distance it cannot compute", func() {
+			gg.It("ranks a +Inf distance as the largest value and leaves out a record whose distance it cannot compute", func() {
 				if !client.GetNodes()[0].SupportsQueryOrderBy() {
 					gg.Skip("Top-K requires a server with Top-K support")
 				}
@@ -1201,16 +1201,17 @@ var _ = gg.Describe("Vector Test", func() {
 					return ids, queryErr
 				}
 
-				// A record whose distance can't be computed fails the whole
-				// query, or ranks last in either direction with
-				// ExpReadFlagEvalNoFail.
-				for _, direction := range []as.OrderDirection{as.OrderAsc, as.OrderDesc} {
-					_, err := rankedIDs(direction, as.ExpReadFlagDefault)
-					gm.Expect(err).To(gm.HaveOccurred())
-					gm.Expect(err.Matches(ast.OP_NOT_APPLICABLE)).To(gm.BeTrue(), err.Error())
-				}
+				// A record whose distance can't be computed is left out, or
+				// ranks last in either direction with ExpReadFlagEvalNoFail.
+				ids, err := rankedIDs(as.OrderAsc, as.ExpReadFlagDefault)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(ids).To(gm.Equal([]int{1, 2, 0}))
 
-				ids, err := rankedIDs(as.OrderAsc, as.ExpReadFlagEvalNoFail)
+				ids, err = rankedIDs(as.OrderDesc, as.ExpReadFlagDefault)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(ids).To(gm.Equal([]int{0, 2, 1}))
+
+				ids, err = rankedIDs(as.OrderAsc, as.ExpReadFlagEvalNoFail)
 				gm.Expect(err).ToNot(gm.HaveOccurred())
 				gm.Expect(ids).To(gm.Equal([]int{1, 2, 0, 3}))
 
