@@ -431,10 +431,11 @@ func QueryVectorKNN() Fixture {
 	return Fixture{
 		Setup:   func() error { return DeleteKeys(keys...) },
 		Cleanup: func() error { return DeleteKeys(keys...) },
-		// Record i holds (i, i, i, i) in "vec": nearest to (7.3, ...) by
-		// squared Euclidean distance are 7, 8, 6, 9, 5; largest dot product
-		// with (1, ...) are 19 down to 15. "dir" holds a unit vector at i*10
-		// degrees: most similar by cosine to 72 degrees are 7, 8, 6, 9, 5.
+		// Record i holds two vectors: "vec" is (i, i, i, i), and "dir" is a
+		// 2-D unit vector at i*10 degrees. The expected top 5 ids are:
+		//   squared Euclidean to (7.3, 7.3, 7.3, 7.3), ascending: 7, 8, 6, 9, 5
+		//   dot product with (1, 1, 1, 1), descending: 19, 18, 17, 16, 15
+		//   cosine similarity to 72 degrees, descending: 7, 8, 6, 9, 5
 		Validate: func() error {
 			radians := 72 * math.Pi / 180
 			checks := []struct {
