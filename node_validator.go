@@ -27,6 +27,12 @@ import (
 	"github.com/aerospike/aerospike-client-go/v8/types"
 )
 
+// Bounds of the delay between connect starts to the addresses of one peer.
+const (
+	staggerDelay    = 250 * time.Millisecond
+	minStaggerDelay = 100 * time.Millisecond
+)
+
 type nodesToAddT map[string]*Node
 
 func (nta nodesToAddT) addNodeIfNotExists(ndv *nodeValidator, cluster *Cluster) bool {
@@ -126,15 +132,12 @@ func (ndv *nodeValidator) validateNode(cluster *Cluster, host *Host) Error {
 	return resultErr
 }
 
-// validateAny validates the first alias whose TCP connect completes. Connects
-// start in alias order, the next one after the stagger delay or as soon as an
-// earlier connect fails, and all end by one deadline. When the connected alias
-// fails validation, the remaining aliases are tried the same way until that
-// deadline.
+// validateAny validates the first alias to connect, starting connects in order
+// with a stagger delay, until the tend interval ends.
 func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
-	bound := staggerBound(cluster.clientPolicy.Load())
-	delay := min(staggerDelay, bound/time.Duration(len(ndv.aliases)))
-	deadline := time.Now().Add(bound)
+	policy := cluster.clientPolicy.Load()
+	delay := peerStaggerDelay(policy, len(ndv.aliases))
+	deadline := time.Now().Add(policy.TendInterval)
 
 	remaining := ndv.aliases
 	var resultErr Error
@@ -153,24 +156,18 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 	}
 
 	if len(remaining) > 0 {
-		resultErr = chainErrors(newError(types.TIMEOUT, fmt.Sprintf("No connection to %s completed for %d addresses within %s", host, len(ndv.aliases), bound)), resultErr)
+		resultErr = chainErrors(newError(types.TIMEOUT, fmt.Sprintf("No connection to %s completed for %d addresses within %s", host, len(ndv.aliases), policy.TendInterval)), resultErr)
 	}
 	return resultErr
 }
 
-const staggerDelay = 250 * time.Millisecond
-
-// staggerBound is min(Timeout/2, TendInterval), so no connect waits longer
-// than a single alias connect does.
-func staggerBound(policy *ClientPolicy) time.Duration {
-	bound := policy.Timeout / 2
-	if policy.TendInterval > 0 && (bound <= 0 || policy.TendInterval < bound) {
-		bound = policy.TendInterval
+// peerStaggerDelay spaces the connect starts of a peer's addresses.
+func peerStaggerDelay(policy *ClientPolicy, addressCount int) time.Duration {
+	budget := policy.TendInterval
+	if policy.Timeout > 0 {
+		budget = min(policy.Timeout/2, policy.TendInterval)
 	}
-	if bound <= 0 {
-		bound = 5 * time.Second
-	}
-	return bound
+	return min(staggerDelay, max(minStaggerDelay, budget/time.Duration(addressCount)))
 }
 
 // connectFirst returns the first alias whose TCP connect completes, and the
