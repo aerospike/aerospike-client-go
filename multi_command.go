@@ -46,6 +46,10 @@ type baseMultiCommand struct {
 	// the server sent none. Reset at the start of each parseKey.
 	lastUpdateTime int64
 
+	// The current Top-K record's raw bins, reused for every record.
+	topKBins     []topKRawBin
+	topKBinBytes []byte
+
 	terminationErrorType types.ResultCode
 
 	resObjType     reflect.Type
@@ -429,6 +433,24 @@ func (cmd *baseMultiCommand) readBytes(length int) (err Error) {
 	return nil
 }
 
+// addBinValue sets a bin's value, collecting repeated values of an operation
+// query into OpResults.
+func addBinValue(bins BinMap, name string, value any, isOperation bool) {
+	if !isOperation {
+		bins[name] = value
+		return
+	}
+	if existingValue, exists := bins[name]; exists {
+		if opResults, isOpResults := existingValue.(OpResults); isOpResults {
+			bins[name] = append(opResults, value)
+		} else {
+			bins[name] = OpResults{existingValue, value}
+		}
+	} else {
+		bins[name] = value
+	}
+}
+
 func (cmd *baseMultiCommand) parseRecordResults(ifc command, receiveSize int) (bool, Error) {
 	// Read/parse remaining message bytes one record at a time.
 	cmd.dataOffset = 0
@@ -496,6 +518,16 @@ func (cmd *baseMultiCommand) parseRecordResults(ifc command, receiveSize int) (b
 			continue
 		}
 
+		// Top-K records arrive best first, not in digest order, so they set no
+		// resume point: a retried partition is scanned again and the merger
+		// drops the duplicates.
+		if cmd.topKMerger != nil && cmd.selectCases == nil {
+			if err := cmd.mergeTopKRecord(key, opCount, generation, expiration, bval); err != nil {
+				return false, newNodeError(cmd.node, err)
+			}
+			continue
+		}
+
 		// if there is a recordset, process the record traditionally
 		// otherwise, it is supposed to be a record channel
 		if cmd.selectCases == nil {
@@ -528,31 +560,10 @@ func (cmd *baseMultiCommand) parseRecordResults(ifc command, receiveSize int) (b
 				if bins == nil {
 					bins = make(BinMap, opCount)
 				}
-
-				if cmd.isOperation {
-					if prev, ok := bins[name]; ok {
-						if prev2, ok := prev.(OpResults); ok {
-							bins[name] = append(prev2, value)
-						} else {
-							bins[name] = OpResults{prev, value}
-						}
-					} else {
-						bins[name] = value
-					}
-				} else {
-					bins[name] = value
-				}
+				addBinValue(bins, name, value, cmd.isOperation)
 			}
 
 			if !cmd.tracker.allowRecord(cmd.nodePartitions) {
-				continue
-			}
-
-			// Top-K records arrive best first, not in digest order, so they
-			// set no resume point: a retried partition is scanned again and
-			// the merger drops the duplicates.
-			if cmd.topKMerger != nil {
-				cmd.topKMerger.add(&Result{Record: newRecord(cmd.node, key, bins, generation, expiration), Err: nil, BVal: &bval}, cmd.lastUpdateTime)
 				continue
 			}
 
