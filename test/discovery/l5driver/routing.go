@@ -34,6 +34,9 @@ const (
 	heartbeatEvery     = 100 * time.Millisecond
 	reachabilityEvery  = 500 * time.Millisecond
 	reachabilityBudget = time.Second
+	// recentSendWindow is how recently a connection must have sent data to
+	// count as carrying the node's traffic. It spans two checks.
+	recentSendWindow = 2 * reachabilityEvery
 )
 
 // nodeView is what a snapshot reports for one node, apart from reachability.
@@ -271,8 +274,9 @@ func (monitor *routingMonitor) startChecks() {
 			continue
 		}
 		monitor.checking[node] = true
+		previous := monitor.checks[node].address
 		go func(node *as.Node) {
-			result := checkNode(node)
+			result := checkNode(node, previous)
 			monitor.checkLock.Lock()
 			monitor.checks[node] = result
 			delete(monitor.checking, node)
@@ -287,10 +291,10 @@ func (monitor *routingMonitor) startChecks() {
 }
 
 // checkNode asks the node for its name over a pooled connection, as a
-// command would, and reports the address the client's connections to it use.
+// command would, and reports the address the client's traffic to it uses.
 // A host name is never resolved here: a lookup answers what a new connection
 // might pick, not what the open ones are connected to.
-func checkNode(node *as.Node) reachability {
+func checkNode(node *as.Node, previous *string) reachability {
 	result := reachability{reachable: answersWithName(node)}
 	host := node.GetHost()
 	if net.ParseIP(host.Name) != nil {
@@ -298,7 +302,7 @@ func checkNode(node *as.Node) reachability {
 		result.address = &hostIP
 		return result
 	}
-	result.address = connectedAddress(host.Port)
+	result.address = trafficAddress(host.Port, previous, recentSendWindow)
 	return result
 }
 
@@ -333,14 +337,54 @@ func connectedAddress(port int) *string {
 		return nil
 	}
 	connections := map[string]int{}
-	for _, tablePath := range []string{"/proc/self/net/tcp", "/proc/self/net/tcp6"} {
-		if table, err := os.ReadFile(tablePath); err == nil {
-			countConnectionsTo(string(table), port, owned, connections)
-		}
+	for _, table := range connectionTables() {
+		countConnectionsTo(table, port, owned, connections)
 	}
+	return mostUsedAddress(connections)
+}
+
+// trafficAddress returns the remote IP that carries this process's traffic
+// to port. It stays on previous while a connection to it sent data within
+// window, so a node with connections to several IPs is reported off an IP
+// only once its traffic has left it. With no recent traffic it stays on
+// previous while a connection to it is open. It is nil when there is no
+// connection or the platform has no /proc.
+func trafficAddress(port int, previous *string, window time.Duration) *string {
+	socketFDs := ownSocketFDs()
+	if len(socketFDs) == 0 {
+		return nil
+	}
+	open, sending := map[string]int{}, map[string]int{}
+	isOwned := func(inode string) bool {
+		_, owned := socketFDs[inode]
+		return owned
+	}
+	for _, table := range connectionTables() {
+		forEachEstablishedConnectionTo(table, port, isOwned, func(remoteIP, inode string) {
+			open[remoteIP]++
+			if sentWithin(socketFDs[inode], window) {
+				sending[remoteIP]++
+			}
+		})
+	}
+	if previous != nil && sending[*previous] > 0 {
+		return previous
+	}
+	if address := mostUsedAddress(sending); address != nil {
+		return address
+	}
+	if previous != nil && open[*previous] > 0 {
+		return previous
+	}
+	return mostUsedAddress(open)
+}
+
+// mostUsedAddress returns the address with the highest count, the lowest
+// address on a tie, or nil when there is none.
+func mostUsedAddress(counts map[string]int) *string {
 	var best string
-	for address, count := range connections {
-		if best == "" || count > connections[best] || (count == connections[best] && address < best) {
+	for address, count := range counts {
+		if best == "" || count > counts[best] || (count == counts[best] && address < best) {
 			best = address
 		}
 	}
@@ -350,35 +394,74 @@ func connectedAddress(port int) *string {
 	return &best
 }
 
+// connectionTables returns this process's /proc TCP tables that could be read.
+func connectionTables() []string {
+	tables := make([]string, 0, 2)
+	for _, tablePath := range []string{"/proc/self/net/tcp", "/proc/self/net/tcp6"} {
+		if table, err := os.ReadFile(tablePath); err == nil {
+			tables = append(tables, string(table))
+		}
+	}
+	return tables
+}
+
 // ownSocketInodes returns the inodes of the sockets this process holds.
 func ownSocketInodes() map[string]bool {
+	socketFDs := ownSocketFDs()
+	if socketFDs == nil {
+		return nil
+	}
+	inodes := make(map[string]bool, len(socketFDs))
+	for inode := range socketFDs {
+		inodes[inode] = true
+	}
+	return inodes
+}
+
+// ownSocketFDs maps the inode of every socket this process holds to its file
+// descriptor.
+func ownSocketFDs() map[string]int {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		return nil
 	}
-	inodes := map[string]bool{}
+	socketFDs := map[string]int{}
 	for _, entry := range entries {
+		fd, err := strconv.Atoi(entry.Name())
+		if err != nil {
+			continue
+		}
 		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
 		if err != nil {
 			continue
 		}
 		if inode, isSocket := strings.CutPrefix(target, "socket:["); isSocket {
-			inodes[strings.TrimSuffix(inode, "]")] = true
+			socketFDs[strings.TrimSuffix(inode, "]")] = fd
 		}
 	}
-	return inodes
+	return socketFDs
 }
 
 // countConnectionsTo adds the remote IP of every established connection to
 // port in a /proc/net/tcp or tcp6 table whose inode is in owned.
 func countConnectionsTo(table string, port int, owned map[string]bool, connections map[string]int) {
+	isOwned := func(inode string) bool { return owned[inode] }
+	forEachEstablishedConnectionTo(table, port, isOwned, func(remoteIP, _ string) {
+		connections[remoteIP]++
+	})
+}
+
+// forEachEstablishedConnectionTo calls visit with the remote IP and inode of
+// every established connection to port in a /proc/net/tcp or tcp6 table whose
+// inode isOwned accepts.
+func forEachEstablishedConnectionTo(table string, port int, isOwned func(inode string) bool, visit func(remoteIP, inode string)) {
 	for _, row := range strings.Split(table, "\n")[1:] {
 		fields := strings.Fields(row)
-		if len(fields) < 10 || fields[3] != tcpStateEstablished || !owned[fields[9]] {
+		if len(fields) < 10 || fields[3] != tcpStateEstablished || !isOwned(fields[9]) {
 			continue
 		}
 		if remote, ok := tableAddress(fields[2]); ok && remote.Port == port {
-			connections[remote.IP.String()]++
+			visit(remote.IP.String(), fields[9])
 		}
 	}
 }

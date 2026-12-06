@@ -621,3 +621,88 @@ func TestConnectedAddressReadsTheProcessesOwnOpenConnection(t *testing.T) {
 		t.Fatalf("address %v, want 127.0.0.1", address)
 	}
 }
+
+// listenOnTwoLoopbackAddresses listens on 127.0.0.1 and 127.0.0.2 at one port,
+// standing in for a node name that resolves to two addresses.
+func listenOnTwoLoopbackAddresses(t *testing.T) int {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("socket send times are read on Linux only")
+	}
+	first, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { first.Close() })
+	port := first.Addr().(*net.TCPAddr).Port
+	second, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.2", strconv.Itoa(port)))
+	if err != nil {
+		t.Skipf("127.0.0.2 is not usable here: %v", err)
+	}
+	t.Cleanup(func() { second.Close() })
+	return port
+}
+
+func dialLoopback(t *testing.T, ip string, port int) net.Conn {
+	t.Helper()
+	conn, err := net.Dial("tcp4", net.JoinHostPort(ip, strconv.Itoa(port)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return conn
+}
+
+func sendOn(t *testing.T, conns ...net.Conn) {
+	t.Helper()
+	for _, conn := range conns {
+		if _, err := conn.Write([]byte("x")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+const trafficTestWindow = 50 * time.Millisecond
+
+// idleBeyondTheWindow waits until no connection opened so far has sent within the test window.
+func idleBeyondTheWindow() {
+	time.Sleep(3 * trafficTestWindow)
+}
+
+func TestTrafficAddressStaysOnThePreviousAddressWhileAnyConnectionToItSends(t *testing.T) {
+	port := listenOnTwoLoopbackAddresses(t)
+	busy := []net.Conn{dialLoopback(t, "127.0.0.1", port), dialLoopback(t, "127.0.0.1", port), dialLoopback(t, "127.0.0.1", port)}
+	stillUsed := dialLoopback(t, "127.0.0.2", port)
+	sendOn(t, append(busy, stillUsed)...)
+
+	previous := "127.0.0.2"
+	if address := trafficAddress(port, &previous, trafficTestWindow); address == nil || *address != "127.0.0.2" {
+		t.Fatalf("address %v, want 127.0.0.2 while a connection to it still sends", address)
+	}
+}
+
+func TestTrafficAddressLeavesThePreviousAddressOnceNoConnectionToItSends(t *testing.T) {
+	port := listenOnTwoLoopbackAddresses(t)
+	dialLoopback(t, "127.0.0.2", port)
+	live := dialLoopback(t, "127.0.0.1", port)
+	idleBeyondTheWindow()
+	sendOn(t, live)
+
+	previous := "127.0.0.2"
+	if address := trafficAddress(port, &previous, trafficTestWindow); address == nil || *address != "127.0.0.1" {
+		t.Fatalf("address %v, want 127.0.0.1 once only it carries traffic", address)
+	}
+}
+
+func TestTrafficAddressStaysOnThePreviousAddressWhileNoConnectionSends(t *testing.T) {
+	port := listenOnTwoLoopbackAddresses(t)
+	dialLoopback(t, "127.0.0.1", port)
+	dialLoopback(t, "127.0.0.1", port)
+	dialLoopback(t, "127.0.0.2", port)
+	idleBeyondTheWindow()
+
+	previous := "127.0.0.2"
+	if address := trafficAddress(port, &previous, trafficTestWindow); address == nil || *address != "127.0.0.2" {
+		t.Fatalf("address %v, want 127.0.0.2 while nothing sends and a connection to it is open", address)
+	}
+}
