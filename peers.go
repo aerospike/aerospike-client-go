@@ -25,10 +25,6 @@ type peers struct {
 	_nodesToRemove sm.Map[string, *Node]
 	refreshCount   atomic.Int
 	genChanged     atomic.Bool
-
-	// partialView is set when a peers reply named nodes it could not
-	// address; node removal is skipped for that tend.
-	partialView atomic.Bool
 }
 
 // newPeers creates a new peers object

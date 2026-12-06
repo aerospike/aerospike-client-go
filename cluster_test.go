@@ -935,3 +935,72 @@ func (proxy *switchProxy) close() {
 		conn.Close()
 	}
 }
+
+var _ = gg.Describe("Node removal with services-alternate", gg.Label("discovery"), func() {
+	const (
+		nodeA = "BB9A0000000000A1"
+		nodeB = "BB9B0000000000B1"
+		nodeC = "BB9C0000000000C1"
+		nodeD = "BB9D0000000000D1"
+	)
+
+	gg.It("removes a stopped node while another node has no alternate address, and adds that node once its address is configured", func() {
+		logs := captureWarnLogs()
+		loopback := "127.0.0.1"
+		start := func(name string) *stubNodeServer {
+			server, err := newStubNodeServer(net.ParseIP(loopback), 0, name)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gg.DeferCleanup(server.close)
+			return server
+		}
+		a, b, c, d := start(nodeA), start(nodeB), start(nodeC), start(nodeD)
+
+		// Every node lists the others in the standard peers list. Only nodes
+		// with an alternate address are listed in the alternate list.
+		advertise := func(withAlternate []*stubNodeServer, standardOnly ...*stubNodeServer) {
+			var names []string
+			var ports []int
+			for _, server := range append(withAlternate, standardOnly...) {
+				names = append(names, server.nodeName)
+				ports = append(ports, server.port())
+			}
+			for i, server := range withAlternate {
+				server.setPeers(peersFor(loopback, names, ports, i))
+				server.setAlternatePeers(peersFor(loopback, names[:len(withAlternate)], ports[:len(withAlternate)], i))
+			}
+			for i, server := range standardOnly {
+				server.setPeers(peersFor(loopback, names, ports, len(withAlternate)+i))
+				server.setAlternatePeers("")
+			}
+		}
+		tends := func(client *Client, count int) {
+			for range count {
+				_ = client.cluster.tend()
+			}
+		}
+
+		advertise([]*stubNodeServer{a, b, c}, d)
+		policy := NewClientPolicy()
+		policy.Timeout = 500 * time.Millisecond
+		policy.TendInterval = time.Hour
+		policy.UseServicesAlternate = true
+		client, err := NewClientWithPolicyAndHost(policy, NewHost(loopback, a.port()))
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(client.Close)
+
+		gm.Eventually(func() []string {
+			tends(client, 1)
+			return client.GetNodeNames()
+		}, 5*time.Second).Should(gm.ConsistOf(nodeA, nodeB, nodeC))
+		gm.Expect(logs.linesNaming(nodeD)).To(gm.ContainElement(gm.ContainSubstring("has no alternate-access-address")))
+
+		b.close()
+		advertise([]*stubNodeServer{a, c}, d)
+		tends(client, 3)
+		gm.Expect(client.GetNodeNames()).To(gm.ConsistOf(nodeA, nodeC), "stopped node not removed")
+
+		advertise([]*stubNodeServer{a, c, d})
+		tends(client, 1)
+		gm.Expect(client.GetNodeNames()).To(gm.ConsistOf(nodeA, nodeC, nodeD), "node not added after its alternate address was configured")
+	})
+})

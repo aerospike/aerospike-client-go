@@ -1075,6 +1075,7 @@ type stubNodeServer struct {
 	firstAccept      time.Time
 	hangs            []time.Duration
 	nodeTurns        []string
+	alternatePeers   string
 }
 
 func newStubNodeServer(ip net.IP, port int, nodeName string) (*stubNodeServer, error) {
@@ -1117,6 +1118,14 @@ func (server *stubNodeServer) setOwnsPartitions(ownsPartitions bool) {
 func (server *stubNodeServer) setPeers(peers string) {
 	server.mu.Lock()
 	server.peers = peers
+	server.mu.Unlock()
+}
+
+// setAlternatePeers makes the server answer the alternate service and peers
+// commands, like a node with an alternate access address.
+func (server *stubNodeServer) setAlternatePeers(peers string) {
+	server.mu.Lock()
+	server.alternatePeers = peers
 	server.mu.Unlock()
 }
 
@@ -1311,6 +1320,17 @@ func (server *stubNodeServer) infoValue(command, peers, replicas, nodeName strin
 		return replicas, true
 	case "peers-clear-std":
 		return peers, true
+	case "service-clear-alt", "peers-clear-alt":
+		server.mu.Lock()
+		alternatePeers := server.alternatePeers
+		server.mu.Unlock()
+		if alternatePeers == "" {
+			return "", false
+		}
+		if command == "service-clear-alt" {
+			return server.listener.Addr().String(), true
+		}
+		return alternatePeers, true
 	default:
 		return "", false
 	}

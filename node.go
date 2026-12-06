@@ -361,9 +361,6 @@ func (nd *Node) refreshPeers(peers *peers) {
 	for _, missingNodeName := range peerParser.missingAlternates {
 		logger.Logger.Error("%s", newAlternateAddressMissing(missingNodeName, nil))
 	}
-	if len(peerParser.missingAlternates) > 0 {
-		peers.partialView.Set(true)
-	}
 
 	// If node has no peers, it is suspected to be orphan
 	// if !nd.isOrphan.Get() {

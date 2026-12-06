@@ -457,7 +457,7 @@ func (clstr *Cluster) tend() Error {
 		}
 	})
 
-	if peers.genChanged.Get() && !peers.partialView.Get() {
+	if peers.genChanged.Get() {
 		clstr.findNodesToRemove(peers)
 	}
 
