@@ -814,34 +814,52 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(elapsed).To(gm.BeNumerically("<", staggerDelay))
 		})
 
-		gg.It("starts every address within the bound", func() {
+		// The fourth of four addresses is the only one that answers, so its
+		// first accept comes three stagger delays after validation begins.
+		lastAddressAccepted := func(timeout time.Duration) time.Duration {
 			hung := requireHung(3)
-			const bound = 200 * time.Millisecond
-			cluster := openCluster(2*bound, time.Hour)
+			cluster := openCluster(timeout, time.Hour)
 			live := startServer(first, port, nodeB)
 
 			begin := time.Now()
-			_, err, _ := validate(cluster, registerHostname("last", hung[0], hung[1], hung[2], first))
+			nv, err, _ := validate(cluster, registerHostname("last", hung[0], hung[1], hung[2], first))
 
 			gm.Expect(err).ToNot(gm.HaveOccurred())
-			_, accepted := live.acceptStats()
-			gm.Expect(accepted.Sub(begin)).To(gm.BeNumerically(">=", 3*bound/4), "the fourth address starts after three delays of bound/4")
-			gm.Expect(accepted.Sub(begin)).To(gm.BeNumerically("<", bound))
+			gm.Expect(nv.primaryHost.Name).To(gm.Equal(first.String()))
+			accepts, accepted := live.acceptStats()
+			gm.Expect(accepts).To(gm.BeNumerically(">=", 1))
+			return accepted.Sub(begin)
+		}
+
+		gg.It("spaces the address connects by half the timeout split across the addresses", func() {
+			// Timeout/2 = 600ms over 4 addresses is 150ms, between the 100ms floor and the 250ms cap.
+			elapsed := lastAddressAccepted(1200 * time.Millisecond)
+
+			gm.Expect(elapsed).To(gm.BeNumerically(">=", 3*150*time.Millisecond))
+			gm.Expect(elapsed).To(gm.BeNumerically("<", 3*150*time.Millisecond+100*time.Millisecond))
 		})
 
-		gg.It("fails within half the timeout when every address hangs", func() {
+		gg.It("spaces the address connects at least 100ms apart when the split is smaller", func() {
+			// Timeout/2 = 200ms over 4 addresses is 50ms, raised to the 100ms floor.
+			elapsed := lastAddressAccepted(400 * time.Millisecond)
+
+			gm.Expect(elapsed).To(gm.BeNumerically(">=", 3*minStaggerDelay))
+			gm.Expect(elapsed).To(gm.BeNumerically("<", 3*minStaggerDelay+100*time.Millisecond))
+		})
+
+		gg.It("gives up at the tend interval even when half the timeout is shorter", func() {
 			hung := requireHung(2)
-			const bound = 200 * time.Millisecond
-			cluster := openCluster(2*bound, time.Hour)
+			const interval = 300 * time.Millisecond
+			cluster := openCluster(400*time.Millisecond, interval)
 			hostname := registerHostname("allhung", hung[0], hung[1])
 
 			_, err, elapsed := validate(cluster, hostname)
 
 			gm.Expect(err).To(gm.HaveOccurred())
 			gm.Expect(err.(*AerospikeError).ResultCode).To(gm.Equal(types.TIMEOUT))
-			gm.Expect(err.Error()).To(gm.ContainSubstring(fmt.Sprintf("No connection to %s completed for 2 addresses within %s", NewHost(hostname, port), bound)))
-			gm.Expect(elapsed).To(gm.BeNumerically(">=", bound))
-			gm.Expect(elapsed).To(gm.BeNumerically("<", bound+300*time.Millisecond))
+			gm.Expect(err.Error()).To(gm.ContainSubstring(fmt.Sprintf("No connection to %s completed for 2 addresses within %s", NewHost(hostname, port), interval)))
+			gm.Expect(elapsed).To(gm.BeNumerically(">=", interval), "Timeout/2 is 200ms and must not end validation")
+			gm.Expect(elapsed).To(gm.BeNumerically("<", interval+300*time.Millisecond))
 		})
 
 		gg.It("fails within the tend interval when it is below half the timeout", func() {
