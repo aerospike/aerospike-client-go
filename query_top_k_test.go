@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/aerospike/aerospike-client-go/v8/types"
+	ParticleType "github.com/aerospike/aerospike-client-go/v8/types/particle_type"
 )
 
 // The client re-ranks the records each node returns, so it must order them
@@ -866,6 +867,245 @@ func TestSendTopKResults(t *testing.T) {
 			if got == results[2] {
 				t.Fatal("a result was sent after the recordset was closed")
 			}
+		}
+	})
+}
+
+func TestTopKMergeRecord(t *testing.T) {
+	// newCommand returns a node's command for a Top-K query that keeps the k
+	// best records by the order-by bins.
+	newCommand := func(k int, orderBy orderBySpec, thenOrderBy ...orderBySpec) *baseMultiCommand {
+		statement := NewStatement("test", "topk")
+		statement.SetOrderBy(orderBy.binName, orderBy.orderType, orderBy.direction)
+		for _, spec := range thenOrderBy {
+			statement.ThenOrderBy(spec.binName, spec.orderType, spec.direction)
+		}
+		statement.SetTopK(k)
+		return &baseMultiCommand{topKMerger: newTopKMerger(statement), tracker: &partitionTracker{}}
+	}
+	// wireOf lays out a record's bins as the server sends them.
+	wireOf := func(t *testing.T, bins []*Bin) []byte {
+		t.Helper()
+		writer := &baseCommand{bufferEx: bufferEx{dataBuffer: make([]byte, 4096)}}
+		for _, bin := range bins {
+			if err := writer.writeOperationForBin(bin, _READ); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return writer.dataBuffer[:writer.dataOffset]
+	}
+	receiveWire := func(t *testing.T, cmd *baseMultiCommand, id byte, wire []byte, binCount int) Error {
+		t.Helper()
+		cmd.bc = bufferedConn{conn: &Connection{dataBuffer: wire}, tail: len(wire)}
+		digest := make([]byte, 20)
+		digest[0] = id
+		key, err := NewKeyWithDigest("test", "topk", nil, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cmd.mergeTopKRecord(key, binCount, 1, 0, 0)
+	}
+	receive := func(t *testing.T, cmd *baseMultiCommand, id byte, bins []*Bin) Error {
+		t.Helper()
+		return receiveWire(t, cmd, id, wireOf(t, bins), len(bins))
+	}
+	keptIDs := func(cmd *baseMultiCommand) []byte {
+		var ids []byte
+		for _, result := range cmd.topKMerger.results() {
+			ids = append(ids, result.Record.Key.Digest()[0])
+		}
+		return ids
+	}
+
+	vector, err := NewVectorFloat32([]float32{1, 2, 3, 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The header still says 4 dimensions, so only decoding rejects it.
+	truncatedVector := NewVectorValue(&Vector{wire: vector.wire[:len(vector.wire)-4]})
+
+	t.Run("bins that can't be decoded", func(t *testing.T) {
+		score := func(value int) *Bin { return NewBin("score", value) }
+		updated := func(value int) *Bin { return NewBin("updated", value) }
+		badEmbedding := NewBin("embedding", truncatedVector)
+		descUpdated := orderBySpec{binName: "updated", orderType: BinDataTypeInteger, direction: OrderDesc}
+
+		testCases := []struct {
+			name        string
+			thenOrderBy []orderBySpec
+			records     [][]*Bin
+			wantErr     bool
+			wantIDs     []byte
+		}{
+			{
+				name:    "fail the query in a record that enters the top k",
+				records: [][]*Bin{{score(5), badEmbedding}},
+				wantErr: true,
+			},
+			{
+				name:    "fail the query in a record that takes the place of a kept one",
+				records: [][]*Bin{{score(1)}, {score(5), badEmbedding}},
+				wantErr: true,
+			},
+			{
+				name:    "fail the query in the order-by bin, even of a record that can't make the top k",
+				records: [][]*Bin{{score(5)}, {NewBin("score", truncatedVector)}},
+				wantErr: true,
+			},
+			{
+				name:    "don't fail the query in a record that can't make the top k",
+				records: [][]*Bin{{score(5)}, {score(1), badEmbedding}},
+				wantIDs: []byte{1},
+			},
+			{
+				name:        "fail the query in the second order-by bin, even of a record that can't make the top k",
+				thenOrderBy: []orderBySpec{descUpdated},
+				records:     [][]*Bin{{score(5), updated(9)}, {score(1), NewBin("updated", truncatedVector)}},
+				wantErr:     true,
+			},
+			{
+				name:        "fail the query in a record the second order-by bin lets into the top k",
+				thenOrderBy: []orderBySpec{descUpdated},
+				records:     [][]*Bin{{score(5), updated(1)}, {score(5), updated(9), badEmbedding}},
+				wantErr:     true,
+			},
+			{
+				name:        "don't fail the query in a record the second order-by bin keeps out of the top k",
+				thenOrderBy: []orderBySpec{descUpdated},
+				records:     [][]*Bin{{score(5), updated(9)}, {score(5), updated(1), badEmbedding}},
+				wantIDs:     []byte{1},
+			},
+		}
+
+		for _, testCase := range testCases {
+			t.Run(testCase.name, func(t *testing.T) {
+				cmd := newCommand(1, descInteger, testCase.thenOrderBy...)
+				var err Error
+				for position, bins := range testCase.records {
+					if err = receive(t, cmd, byte(position+1), bins); err != nil {
+						break
+					}
+				}
+				if testCase.wantErr {
+					if err == nil || !err.Matches(types.PARSE_ERROR) {
+						t.Errorf("err = %v, want PARSE_ERROR", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := keptIDs(cmd); !bytes.Equal(got, testCase.wantIDs) {
+					t.Errorf("kept records %v, want %v", got, testCase.wantIDs)
+				}
+			})
+		}
+	})
+
+	t.Run("keeps a newer copy of a kept record even when it ranks worse", func(t *testing.T) {
+		cmd := newCommand(1, descInteger)
+		cmd.lastUpdateTime = 1
+		if err := receive(t, cmd, 1, []*Bin{NewBin("score", 5)}); err != nil {
+			t.Fatal(err)
+		}
+		cmd.lastUpdateTime = 2
+		if err := receive(t, cmd, 1, []*Bin{NewBin("score", 1)}); err != nil {
+			t.Fatal(err)
+		}
+
+		results := cmd.topKMerger.results()
+		if len(results) != 1 || results[0].Record.Bins["score"] != 1 {
+			t.Errorf("kept %v, want only the newer copy with score 1", results)
+		}
+	})
+
+	t.Run("fails on a list cut short instead of reading the bin after it", func(t *testing.T) {
+		// The list header promises 3 items; the bin holds 1.
+		wire := wireOf(t, []*Bin{NewBin("tags", []byte{0x93, 0x01}), NewBin("score", 5), NewBin("label", "doc")})
+		wire[5] = ParticleType.LIST
+
+		cmd := newCommand(1, descInteger)
+		failed := func() (failed bool) {
+			defer func() {
+				if recover() != nil {
+					failed = true
+				}
+			}()
+			return receiveWire(t, cmd, 1, wire, 3) != nil
+		}()
+		if !failed {
+			t.Errorf("list decoded as %v, want the query to fail", cmd.topKMerger.results()[0].Record.Bins["tags"])
+		}
+	})
+
+	t.Run("returns the top k with every other bin type decoded, never decoding a dropped record", func(t *testing.T) {
+		otherBins := []struct {
+			bin  *Bin
+			want any
+		}{
+			{NewBin("count", 7), 7},
+			{NewBin("ratio", 0.5), 0.5},
+			{NewBin("label", "doc"), "doc"},
+			{NewBin("payload", []byte{1, 2}), []byte{1, 2}},
+			{NewBin("flag", true), true},
+			{NewBin("sketch", NewHLLValue([]byte{3, 4})), HLLValue{3, 4}},
+			{NewBin("embedding", NewVectorValue(vector)), vector},
+			{NewBin("meta", map[string]any{"color": "red"}), map[any]any{"color": "red"}},
+			{NewBin("tags", []any{"a", 1}), []any{"a", 1}},
+			{NewBin("location", NewGeoJSONValue(`{"type":"Point","coordinates":[1,2]}`)), GeoJSONValue(`{"type":"Point","coordinates":[1,2]}`)},
+		}
+
+		orderByCases := []struct {
+			name    string
+			orderBy orderBySpec
+			scoreOf func(rank int) any
+		}{
+			{"integer", descInteger, func(rank int) any { return rank }},
+			{"double", orderBySpec{binName: "score", orderType: BinDataTypeDouble, direction: OrderDesc}, func(rank int) any { return float64(rank) }},
+			{"bytes", orderBySpec{binName: "score", orderType: BinDataTypeBytes, direction: OrderDesc}, func(rank int) any { return []byte{byte(rank)} }},
+		}
+
+		for _, orderByCase := range orderByCases {
+			t.Run("ordered by "+orderByCase.name, func(t *testing.T) {
+				scoreType := NewValue(orderByCase.scoreOf(0)).GetType()
+				cmd := newCommand(2, orderByCase.orderBy)
+
+				// Rank 2 arrives when the top 2 are ranks 3 and 5, so it is dropped
+				// unread; its embedding can't be decoded.
+				ranks := []int{3, 1, 5, 2, 4}
+				for position, rank := range ranks {
+					bins := []*Bin{NewBin("score", orderByCase.scoreOf(rank))}
+					for _, other := range otherBins {
+						if other.bin.Value.GetType() == scoreType {
+							continue
+						}
+						if rank == 2 && other.bin.Name == "embedding" {
+							bins = append(bins, NewBin("embedding", truncatedVector))
+							continue
+						}
+						bins = append(bins, other.bin)
+					}
+					if err := receive(t, cmd, byte(position+1), bins); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				results := cmd.topKMerger.results()
+				if got := keptIDs(cmd); !bytes.Equal(got, []byte{3, 5}) {
+					t.Fatalf("kept records %v, want [3 5] (ranks 5 and 4)", got)
+				}
+				for position, rank := range []int{5, 4} {
+					want := BinMap{"score": orderByCase.scoreOf(rank)}
+					for _, other := range otherBins {
+						if other.bin.Value.GetType() != scoreType {
+							want[other.bin.Name] = other.want
+						}
+					}
+					if got := results[position].Record.Bins; !reflect.DeepEqual(got, want) {
+						t.Errorf("record with rank %d: bins %v, want %v", rank, got, want)
+					}
+				}
+			})
 		}
 	})
 }

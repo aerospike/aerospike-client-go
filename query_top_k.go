@@ -21,6 +21,8 @@ import (
 	"math"
 	"slices"
 	"sync"
+
+	Buffer "github.com/aerospike/aerospike-client-go/v8/utils/buffer"
 )
 
 // topKMerger keeps the k best records of a Top-K query across nodes and
@@ -118,6 +120,19 @@ func (merger *topKMerger) add(result *Result, lastUpdateTime int64) {
 	merger.byDigest[entry.digest] = entry
 }
 
+// admits reports whether add could keep a record with these values now.
+func (merger *topKMerger) admits(digest [20]byte, firstValue, secondValue orderByValue) bool {
+	candidate := topKEntry{firstValue: firstValue, secondValue: secondValue, digest: digest}
+
+	merger.mu.Lock()
+	defer merger.mu.Unlock()
+
+	if _, kept := merger.byDigest[digest]; kept {
+		return true
+	}
+	return len(merger.heap) < merger.limit || merger.ranksAhead(&candidate, merger.heap[0])
+}
+
 // results returns the kept records, best first.
 func (merger *topKMerger) results() []*Result {
 	merger.mu.Lock()
@@ -143,15 +158,130 @@ func (merger *topKMerger) results() []*Result {
 }
 
 //-------------------------------------------------------
+// Reading a Top-K record
+//-------------------------------------------------------
+
+// topKRawBin locates an undecoded bin in topKBinBytes: its name is
+// [nameStart:valueStart] and its value [valueStart:valueEnd].
+type topKRawBin struct {
+	particleType int
+	nameStart    int
+	valueStart   int
+	valueEnd     int
+}
+
+// mergeTopKRecord drops a record that can't enter the top k before decoding
+// its bins. Only the order-by bins of a dropped record can fail the query.
+func (cmd *baseMultiCommand) mergeTopKRecord(key *Key, opCount int, generation, expiration uint32, bval int64) Error {
+	if err := cmd.readTopKBins(opCount); err != nil {
+		return err
+	}
+	if !cmd.tracker.allowRecord(cmd.nodePartitions) {
+		return nil
+	}
+
+	merger := cmd.topKMerger
+	firstValue, err := cmd.topKOrderByValue(merger.orderBy)
+	if err != nil {
+		return err
+	}
+	var secondValue orderByValue
+	if merger.hasThenOrderBy {
+		if secondValue, err = cmd.topKOrderByValue(merger.thenOrderBy); err != nil {
+			return err
+		}
+	}
+	if !merger.admits(key.digest, firstValue, secondValue) {
+		return nil
+	}
+
+	bins, err := cmd.decodeTopKBins()
+	if err != nil {
+		return err
+	}
+	merger.add(&Result{Record: newRecord(cmd.node, key, bins, generation, expiration), Err: nil, BVal: &bval}, cmd.lastUpdateTime)
+	return nil
+}
+
+func (cmd *baseMultiCommand) readTopKBins(opCount int) Error {
+	cmd.topKBins = cmd.topKBins[:0]
+	cmd.topKBinBytes = cmd.topKBinBytes[:0]
+
+	for i := 0; i < opCount; i++ {
+		if err := cmd.readBytes(8); err != nil {
+			return err
+		}
+
+		opSize := int(Buffer.BytesToUint32(cmd.dataBuffer, 0))
+		particleType := int(cmd.dataBuffer[5])
+		nameSize := int(cmd.dataBuffer[7])
+
+		if err := cmd.readBytes(nameSize); err != nil {
+			return err
+		}
+		nameStart := len(cmd.topKBinBytes)
+		cmd.topKBinBytes = append(cmd.topKBinBytes, cmd.dataBuffer[:nameSize]...)
+
+		particleBytesSize := opSize - (4 + nameSize)
+		if err := cmd.readBytes(particleBytesSize); err != nil {
+			return err
+		}
+		valueStart := len(cmd.topKBinBytes)
+		cmd.topKBinBytes = append(cmd.topKBinBytes, cmd.dataBuffer[:particleBytesSize]...)
+
+		cmd.topKBins = append(cmd.topKBins, topKRawBin{
+			particleType: particleType,
+			nameStart:    nameStart,
+			valueStart:   valueStart,
+			valueEnd:     len(cmd.topKBinBytes),
+		})
+	}
+	return nil
+}
+
+func (cmd *baseMultiCommand) topKOrderByValue(spec orderBySpec) (orderByValue, Error) {
+	for _, bin := range cmd.topKBins {
+		if string(cmd.topKBinBytes[bin.nameStart:bin.valueStart]) != spec.binName {
+			continue
+		}
+		value, err := bytesToParticleRaw(bin.particleType, cmd.topKBinBytes[bin.valueStart:bin.valueEnd], 0, bin.valueEnd-bin.valueStart, cmd.rawCDT)
+		if err != nil {
+			return orderByValue{}, err
+		}
+		return orderByValueOfBin(value, spec), nil
+	}
+	return orderByValue{isNil: true}, nil
+}
+
+func (cmd *baseMultiCommand) decodeTopKBins() (BinMap, Error) {
+	var bins BinMap
+	for _, bin := range cmd.topKBins {
+		value, err := bytesToParticleRaw(bin.particleType, cmd.topKBinBytes[bin.valueStart:bin.valueEnd], 0, bin.valueEnd-bin.valueStart, cmd.rawCDT)
+		if err != nil {
+			return nil, err
+		}
+		if bins == nil {
+			bins = make(BinMap, len(cmd.topKBins))
+		}
+		addBinValue(bins, string(cmd.topKBinBytes[bin.nameStart:bin.valueStart]), value, cmd.isOperation)
+	}
+	return bins, nil
+}
+
+//-------------------------------------------------------
 // Order-by value
 //-------------------------------------------------------
 
 // orderByValueOf reads the record's value of one order-by bin. A value of
 // any type other than the bin's order-by type is nil.
 func orderByValueOf(record *Record, spec orderBySpec) orderByValue {
+	return orderByValueOfBin(record.Bins[spec.binName], spec)
+}
+
+func orderByValueOfBin(binValue any, spec orderBySpec) orderByValue {
 	orderType := spec.orderType
 
-	switch value := record.Bins[spec.binName].(type) {
+	switch value := binValue.(type) {
 	case int:
 		if orderType == BinDataTypeInteger {
 			return orderByValue{integer: int64(value)}
