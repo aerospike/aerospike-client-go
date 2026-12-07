@@ -126,6 +126,36 @@ var _ = gg.Describe("Translation collision detection", gg.Label("discovery"), fu
 		gm.Expect(tendPeers.nodes()).ToNot(gm.HaveKey("B"))
 		gm.Expect(tendPeers.nodes()).ToNot(gm.HaveKey("C"))
 	})
+
+	gg.DescribeTable("adds neither of two nodes validated on one IP address written in two forms",
+		func(oneForm, otherForm string) {
+			cluster := &Cluster{translatorName: "static-map", nodesMap: *sm.New[string, *Node](4), clientPolicy: new(atomic.Pointer[ClientPolicy])}
+			cluster.clientPolicy.Store(NewClientPolicy())
+
+			tendPeers := newPeers(8, 8)
+			tendPeers.appendPeers([]*peer{
+				newTestPeer("B", NewHost(oneForm, 3000)),
+				newTestPeer("C", NewHost(otherForm, 3000)),
+				newTestPeer("D", NewHost("10.0.1.99", 3000)),
+			})
+			candidates := tendPeers.peers()
+			for _, candidate := range candidates {
+				candidate.validated = &nodeValidator{name: candidate.nodeName, primaryHost: candidate.hosts[0]}
+			}
+
+			added := cluster.addValidatedPeers(tendPeers, candidates)
+
+			gm.Expect(added).To(gm.HaveLen(1), "only the peer on its own address should be added")
+			gm.Expect(added[0].name).To(gm.Equal("D"))
+			gm.Expect(tendPeers.nodes()).To(gm.HaveKey("D"))
+			gm.Expect(tendPeers.nodes()).ToNot(gm.HaveKey("B"))
+			gm.Expect(tendPeers.nodes()).ToNot(gm.HaveKey("C"))
+		},
+		gg.Entry("IPv4 and its IPv4-mapped IPv6 form", "10.0.1.11", "::ffff:10.0.1.11"),
+		gg.Entry("short and long IPv6", "2001:db8::11", "2001:0db8:0:0:0:0:0:11"),
+		gg.Entry("IPv6 with and without a zone", "fe80::11%eth0", "fe80::11"),
+		gg.Entry("IPv6 on two zones", "fe80::11%eth0", "fe80::11%eth1"),
+	)
 })
 
 type countingViewObserver struct {
@@ -462,6 +492,47 @@ var _ = gg.Describe("Peer address collisions", gg.Label("discovery"), func() {
 		gm.Expect(liveNode).ToNot(gm.BeNil(), "the healthy node must stay in the cluster")
 		gm.Expect(liveNode.IsActive()).To(gm.BeTrue(), "the healthy node must stay active")
 		gm.Expect(collisionsFor(capture, newcomerName)).ToNot(gm.BeEmpty(), "the rejected newcomer should be logged as a collision")
+	})
+
+	gg.It("stops at a newcomer address the translator writes as a healthy node's IPv6 socket in long form", func() {
+		live, err := newStubNodeServer(net.ParseIP("::1"), 0, liveName)
+		if err != nil {
+			gg.Skip("IPv6 loopback is not available: " + err.Error())
+		}
+		gg.DeferCleanup(live.close)
+		seed := startServer(0, seedName)
+		newcomer := startServer(0, newcomerName)
+		seed.setPeers(peerList(peerEntry(liveName, "[::1]", live.port())))
+		live.setPeers(peerList(peerEntry(seedName, loopback.String(), seed.port())))
+		newcomer.setPeers(peerList(peerEntry(seedName, loopback.String(), seed.port())))
+
+		const advertised = "10.99.0.1"
+		policy := NewClientPolicy()
+		policy.Timeout = time.Second
+		policy.TendInterval = time.Hour
+		policy.IpMap = map[string]string{advertised: "0:0:0:0:0:0:0:1"}
+		client, err := NewClientWithPolicyAndHost(policy, NewHost(loopback.String(), seed.port()))
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(client.Close)
+		liveNode := nodeNamed(client, liveName)
+		gm.Expect(liveNode).ToNot(gm.BeNil(), "the live node should join before the newcomer is advertised")
+		gm.Expect(liveNode.host.Name).To(gm.Equal("::1"))
+
+		ownAddress := net.JoinHostPort(loopback.String(), strconv.Itoa(newcomer.port()))
+		seed.setPeers(peerList(
+			peerEntry(liveName, "[::1]", live.port()),
+			"["+newcomerName+",,["+net.JoinHostPort(advertised, strconv.Itoa(live.port()))+","+ownAddress+"]]",
+		))
+		for range 2 {
+			_ = client.cluster.tend()
+		}
+
+		gm.Expect(nodeNamed(client, newcomerName)).To(gm.BeNil(), "the newcomer must stop at the long form and not try its own address")
+		gm.Expect(client.GetNodes()).To(gm.HaveLen(2), "only the seed and the live node should be nodes")
+		gm.Expect(nodeNamed(client, liveName)).To(gm.BeIdenticalTo(liveNode), "the healthy node must not be replaced")
+		gm.Expect(liveNode.IsActive()).To(gm.BeTrue(), "the healthy node must stay active")
+		accepted, _ := newcomer.acceptStats()
+		gm.Expect(accepted).To(gm.BeZero(), "the newcomer's own address must not be tried after the long form collides")
 	})
 
 	gg.It("adds a newcomer on the address of a node that failed in the same tend", func() {

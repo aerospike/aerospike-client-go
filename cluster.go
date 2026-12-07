@@ -606,7 +606,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 	byName := make(map[string][]*peer, len(candidates))
 	for _, candidate := range candidates {
 		if nv := candidate.validated; nv != nil {
-			address := addressKey(nv.primaryHost)
+			address := socketKey(nv.primaryHost)
 			byAddress[address] = append(byAddress[address], candidate)
 			byName[nv.name] = append(byName[nv.name], candidate)
 		}
@@ -619,7 +619,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 			continue
 		}
 
-		address := addressKey(nv.primaryHost)
+		address := socketKey(nv.primaryHost)
 		if existing := clstr.findNodeByName(nv.name); existing != nil && existing.name != candidate.nodeName {
 			clstr.warnAddressCollision(candidate.nodeName, existing.name, nv.primaryHost)
 			continue
@@ -687,28 +687,28 @@ func otherPeerNamedOtherwise(list []*peer, self *peer, name string) *peer {
 	return nil
 }
 
-// healthyNodeAt returns the node whose address or dialed address is host, or
-// nil. Only an active node without tend failures owns its address, so a
-// failing node does not block a newcomer or a move. The node named
-// skipNodeName is ignored.
-func (clstr *Cluster) healthyNodeAt(host *Host, skipNodeName string) *Node {
-	return healthyNodeAmong(clstr.GetNodes(), host, skipNodeName)
+// healthyNodeAt returns the node whose address or dialed address matches host
+// by sameHost, or nil. Only an active node without tend failures owns its
+// address, so a failing node does not block a newcomer or a move. The node
+// named skipNodeName is ignored.
+func (clstr *Cluster) healthyNodeAt(host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
+	return healthyNodeAmong(clstr.GetNodes(), host, skipNodeName, sameHost)
 }
 
 // healthyNodeThisTend is healthyNodeAt over the cluster and the nodes added so
 // far this tend.
-func (clstr *Cluster) healthyNodeThisTend(ps *peers, host *Host, skipNodeName string) *Node {
-	if node := clstr.healthyNodeAt(host, skipNodeName); node != nil {
+func (clstr *Cluster) healthyNodeThisTend(ps *peers, host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
+	if node := clstr.healthyNodeAt(host, skipNodeName, sameHost); node != nil {
 		return node
 	}
-	return healthyNodeAmong(slices.Collect(maps.Values(ps.nodes())), host, skipNodeName)
+	return healthyNodeAmong(slices.Collect(maps.Values(ps.nodes())), host, skipNodeName, sameHost)
 }
 
 // healthyNodeAmong is healthyNodeAt over the given nodes.
-func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string) *Node {
+func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
 	for _, node := range nodes {
 		if node.name != skipNodeName && node.active.Get() && node.failures.Get() == 0 &&
-			(sameAddress(node.host, host) || (node.dialedHost != nil && sameAddress(node.dialedHost, host))) {
+			(sameHost(node.host, host) || (node.dialedHost != nil && sameHost(node.dialedHost, host))) {
 			return node
 		}
 	}
@@ -816,7 +816,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	}
 	// Moves run before peers are parsed, so the nodes added so far this tend
 	// are earlier moves.
-	owner := clstr.healthyNodeThisTend(peers, nv.primaryHost, node.name)
+	owner := clstr.healthyNodeThisTend(peers, nv.primaryHost, node.name, sameSocket)
 	if owner != nil {
 		clstr.warnAddressCollision(node.name, owner.name, nv.primaryHost)
 		return

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -559,6 +560,38 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			failTends(opened, old, 1, moveFailedTends)
 			gm.Expect(old.moveAddress).To(gm.Equal(second.String()))
 			gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeIdenticalTo(liveB))
+			gm.Expect(liveB.failures.Get()).To(gm.Equal(0))
+		})
+
+		gg.It("does not move onto a healthy node's address written in another form", func() {
+			otherForm := "::ffff:" + second.String()
+			if second.To4() == nil {
+				otherForm = netip.MustParseAddr(second.String()).StringExpanded()
+			}
+			// The seed resolves only to A so that B joins through the peers
+			// entry in the other form.
+			hostA := registerHostname("owned-form", first)
+			port := freePortOn(first, second)
+			a1 := startServer(first, port, nodeA)
+			a1.setPeers("1,3000,[[" + nodeB + ",,[" + net.JoinHostPort(otherForm, strconv.Itoa(port)) + "]]]")
+			b := startServer(second, port, nodeB)
+			b.setPeers("1,3000,[[" + nodeA + ",,[" + hostA + ":" + strconv.Itoa(port) + "]]]")
+			opened := connectWith(hostA, port, 500*time.Millisecond, time.Hour)
+			gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
+			old := nodeNamed(opened, nodeA)
+			liveB := nodeNamed(opened, nodeB)
+			gm.Expect(liveB.host.Name).To(gm.Equal(otherForm))
+
+			setAddresses(hostA, first, second)
+			b.answerNewConnectionsAs(nodeA)
+			a1.close()
+
+			failTends(opened, old, 1, moveFailedTends)
+			gm.Expect(old.moveAddress).To(gm.Equal(second.String()), "the move must have tried B's address")
+			gm.Expect(nodeOnAddress(opened, nodeA, second)).To(gm.BeFalse(), "A must not move onto B's socket")
+			gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
+			gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeIdenticalTo(liveB))
+			gm.Expect(liveB.host.Name).To(gm.Equal(otherForm))
 			gm.Expect(liveB.failures.Get()).To(gm.Equal(0))
 		})
 

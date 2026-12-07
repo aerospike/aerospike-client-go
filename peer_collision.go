@@ -15,6 +15,7 @@
 package aerospike
 
 import (
+	"net/netip"
 	"strings"
 
 	"github.com/aerospike/aerospike-client-go/v8/logger"
@@ -52,7 +53,7 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 			continue
 		}
 
-		if owner := clstr.healthyNodeThisTend(ps, nv.dialedHost, p.nodeName); owner != nil {
+		if owner := clstr.healthyNodeThisTend(ps, nv.dialedHost, p.nodeName, sameSocket); owner != nil {
 			shared = append(shared, sharedAddress{host: host, owner: owner.name})
 			notTried = p.hosts[i+1:]
 			collided = true
@@ -80,7 +81,7 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 
 // sharedOwner names the node that already serves host, or "" if host is free.
 func (clstr *Cluster) sharedOwner(ps *peers, p *peer, host *Host) string {
-	if node := clstr.healthyNodeThisTend(ps, host, p.nodeName); node != nil {
+	if node := clstr.healthyNodeThisTend(ps, host, p.nodeName, sameAddress); node != nil {
 		return node.name
 	}
 
@@ -120,7 +121,31 @@ func sameAddress(h1, h2 *Host) bool {
 	return h1.Port == h2.Port && strings.EqualFold(h1.Name, h2.Name)
 }
 
-// addressKey is host as a map key that matches hostnames case-insensitively.
-func addressKey(host *Host) hostAndPort {
+// sameSocket reports whether both hosts are one socket: the same port and,
+// when both names are IP addresses, the same IP in any text form, ignoring an
+// IPv6 zone. Other names are compared as in sameAddress.
+func sameSocket(h1, h2 *Host) bool {
+	if h1.Port != h2.Port {
+		return false
+	}
+	ip1, err1 := netip.ParseAddr(h1.Name)
+	ip2, err2 := netip.ParseAddr(h2.Name)
+	if err1 == nil && err2 == nil {
+		return socketIP(ip1) == socketIP(ip2)
+	}
+	return strings.EqualFold(h1.Name, h2.Name)
+}
+
+// socketKey is host as a map key that matches IP addresses as sameSocket does
+// and hostnames case-insensitively.
+func socketKey(host *Host) hostAndPort {
+	if ip, err := netip.ParseAddr(host.Name); err == nil {
+		return hostAndPort{host: socketIP(ip).String(), port: host.Port}
+	}
 	return hostAndPort{host: strings.ToLower(host.Name), port: host.Port}
+}
+
+// socketIP is ip with an IPv4-mapped IPv6 address as IPv4 and no zone.
+func socketIP(ip netip.Addr) netip.Addr {
+	return ip.Unmap().WithZone("")
 }
