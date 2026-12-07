@@ -67,9 +67,9 @@ func TestTLSEnvMatching(t *testing.T) {
 	if cases == "" {
 		t.Skip("set TLS_CASES by running in the aerospike-client-conformance tls-matching environment")
 	}
-	host := requiredTLSEnvValue(t, "ENV_HOST")
-	namespace := requiredTLSEnvValue(t, "ENV_NAMESPACE")
-	control := requiredTLSEnvValue(t, "ENV_CTL")
+	host := requiredEnvValue(t, "ENV_HOST")
+	namespace := requiredEnvValue(t, "ENV_NAMESPACE")
+	control := requiredEnvValue(t, "ENV_CTL")
 	fixtureOutcomes := tlsFixtureOutcomes(t)
 
 	for _, caseName := range strings.Split(cases, ",") {
@@ -79,9 +79,9 @@ func TestTLSEnvMatching(t *testing.T) {
 			}
 			prefix := "TLS_" + strings.ToUpper(caseName) + "_"
 			expected := expectedTLSEnvOutcome(t, caseName, prefix, fixtureOutcomes)
-			tlsName := requiredTLSEnvValue(t, prefix+"NAME")
-			port := tlsEnvPort(t, prefix+"PORT")
-			roots := tlsEnvRoots(t, requiredTLSEnvValue(t, prefix+"CA"))
+			tlsName := requiredEnvValue(t, prefix+"NAME")
+			port := requiredEnvPort(t, prefix+"PORT")
+			roots := tlsEnvRoots(t, requiredEnvValue(t, prefix+"CA"))
 
 			if output, err := exec.Command(control, "serve", caseName).CombinedOutput(); err != nil {
 				t.Fatalf("serve %s: %v\n%s", caseName, err, output)
@@ -100,7 +100,7 @@ func TestTLSEnvMatching(t *testing.T) {
 				t.Fatalf("expected accept, got %v", err)
 			}
 			defer client.Close()
-			if err := putAndGetRecord(client, namespace, caseName); err != nil {
+			if err := putAndGetRecord(client, namespace, "tls", caseName); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -117,16 +117,16 @@ func TestTLSEnvProxy(t *testing.T) {
 	if tlsName == "" {
 		t.Skip("set PROXY_TLS_NAME by running in the aerospike-client-conformance tls-matching environment")
 	}
-	namespace := requiredTLSEnvValue(t, "ENV_NAMESPACE")
-	roots := tlsEnvRoots(t, requiredTLSEnvValue(t, "PROXY_CA"))
+	namespace := requiredEnvValue(t, "ENV_NAMESPACE")
+	roots := tlsEnvRoots(t, requiredEnvValue(t, "PROXY_CA"))
 	forwarders := forwarderTranslator{}
 	for _, node := range []string{"PROXY_NODE_A", "PROXY_NODE_B"} {
-		forwarders[requiredTLSEnvValue(t, node+"_NAME")] = Host{
-			Name: requiredTLSEnvValue(t, node+"_HOST"),
-			Port: tlsEnvPort(t, node+"_PORT"),
+		forwarders[requiredEnvValue(t, node+"_NAME")] = Host{
+			Name: requiredEnvValue(t, node+"_HOST"),
+			Port: requiredEnvPort(t, node+"_PORT"),
 		}
 	}
-	seed := forwarders[requiredTLSEnvValue(t, "PROXY_NODE_A_NAME")]
+	seed := forwarders[requiredEnvValue(t, "PROXY_NODE_A_NAME")]
 
 	policy := tlsEnvClientPolicy(roots)
 	policy.AddressTranslator = forwarders
@@ -162,7 +162,7 @@ func TestTLSEnvProxy(t *testing.T) {
 		}
 	}
 	for record := 0; record < tlsEnvProxyRecords; record++ {
-		if err := putAndGetRecord(client, namespace, "proxy-"+strconv.Itoa(record)); err != nil {
+		if err := putAndGetRecord(client, namespace, "tls", "proxy-"+strconv.Itoa(record)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -193,8 +193,8 @@ func requireTLSNameMismatch(t *testing.T, err error, tlsName string) {
 }
 
 // putAndGetRecord writes a record named name and reads the value back.
-func putAndGetRecord(client *Client, namespace, name string) error {
-	key, err := NewKey(namespace, "tls", name)
+func putAndGetRecord(client *Client, namespace, set, name string) error {
+	key, err := NewKey(namespace, set, name)
 	if err != nil {
 		return err
 	}
@@ -222,7 +222,7 @@ func expectedTLSEnvOutcome(t *testing.T, caseName, prefix string, fixtureOutcome
 		}
 		return outcome
 	}
-	outcome := requiredTLSEnvValue(t, prefix+"EXPECT")
+	outcome := requiredEnvValue(t, prefix+"EXPECT")
 	if outcome != "accept" && outcome != "reject" {
 		t.Fatalf("%sEXPECT is %q, want accept or reject", prefix, outcome)
 	}
@@ -232,7 +232,7 @@ func expectedTLSEnvOutcome(t *testing.T, caseName, prefix string, fixtureOutcome
 // tlsFixtureOutcomes maps each live tls/name-matching.yaml row to its expected outcome.
 func tlsFixtureOutcomes(t *testing.T) map[string]string {
 	t.Helper()
-	dir, err := conformanceFixtureDir(requiredTLSEnvValue(t, "CONFORMANCE_DIR"))
+	dir, err := conformanceFixtureDir(requiredEnvValue(t, "CONFORMANCE_DIR"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +249,7 @@ func tlsFixtureOutcomes(t *testing.T) map[string]string {
 	return outcomes
 }
 
-func requiredTLSEnvValue(t *testing.T, name string) string {
+func requiredEnvValue(t *testing.T, name string) string {
 	t.Helper()
 	value := strings.TrimSpace(os.Getenv(name))
 	if value == "" {
@@ -258,9 +258,9 @@ func requiredTLSEnvValue(t *testing.T, name string) string {
 	return value
 }
 
-func tlsEnvPort(t *testing.T, name string) int {
+func requiredEnvPort(t *testing.T, name string) int {
 	t.Helper()
-	raw := requiredTLSEnvValue(t, name)
+	raw := requiredEnvValue(t, name)
 	port, err := strconv.Atoi(raw)
 	if err != nil || port <= 0 || port > 65535 {
 		t.Fatalf("%s must be a port, got %s", name, raw)

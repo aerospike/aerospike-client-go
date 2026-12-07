@@ -17,9 +17,13 @@ package aerospike
 import (
 	"encoding/binary"
 	"net"
+	"os"
+	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/aerospike/aerospike-client-go/v8/types"
@@ -446,4 +450,142 @@ func decodeDNSName(msg []byte, offset int) (string, int, bool) {
 		offset += length
 	}
 	return "", 0, false
+}
+
+// The dns environment of aerospike-client-conformance (envs/dns.sh) runs two
+// nodes, a standalone node C and a CoreDNS server for zone dns.test. Each node
+// advertises its reachable address as its alternate access address.
+const (
+	dnsEnvSeedsName     = "seeds.dns.test"
+	dnsEnvChangeName    = "_change._tcp.dns.test"
+	dnsEnvRefreshFailed = "Seed refresh by provider dns failed; keeping the current seeds: "
+)
+
+type dnsEnv struct {
+	providerEnvCluster
+	server, config, script string
+	hostC                  string
+	portC                  int
+}
+
+func (env dnsEnv) provider(t *testing.T, name string, recordType DnsRecordType) SeedCandidateProvider {
+	t.Helper()
+	provider, err := NewDnsSeedCandidateProvider(DnsSeedCandidateProviderConfig{
+		Names:      []string{name},
+		RecordType: recordType,
+		Port:       env.port,
+		Servers:    []string{env.server},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return provider
+}
+
+// runScript runs a verb of the environment's script.
+func (env dnsEnv) runScript(t *testing.T, verb ...string) {
+	t.Helper()
+	if output, err := exec.Command(env.script, verb...).CombinedOutput(); err != nil {
+		t.Fatalf("%s %v: %v\n%s", env.script, verb, err, output)
+	}
+}
+
+// waitResolves waits until name resolves to exactly want, so the next case
+// starts on the zone it expects.
+func (env dnsEnv) waitResolves(t *testing.T, name string, recordType DnsRecordType, want []string) {
+	t.Helper()
+	want = slices.Sorted(slices.Values(want))
+	provider := env.provider(t, name, recordType)
+	var resolved []string
+	if !waitUntil(providerEnvWait, func() bool {
+		hosts, err := provider.RefreshSeedCandidates(&SeedCandidateContext{})
+		resolved = slices.Sorted(slices.Values(hostAddresses(hosts)))
+		return err == nil && slices.Equal(resolved, want)
+	}) {
+		t.Fatalf("%s resolved to %v, want %v", name, resolved, want)
+	}
+}
+
+// requireChangedRecordPickedUp points the SRV record at node C and checks that
+// refreshes in the given mode publish it while the cluster keeps serving. Tend
+// mode refreshes on the tend goroutine and starts no refresh goroutine.
+func (env dnsEnv) requireChangedRecordPickedUp(t *testing.T, mode DiscoveryExecutionMode) {
+	t.Helper()
+	policy := env.policy(env.provider(t, dnsEnvChangeName, DnsRecordTypeSRV))
+	policy.DiscoveryExecutionMode = mode
+	client := newProviderEnvClient(t, policy)
+	requireSeeds(t, client, env.seeds()...)
+	env.requireServes(t, client)
+
+	env.runScript(t, "set-change-srv", "node-c")
+	t.Cleanup(func() {
+		env.runScript(t, "set-change-srv", "node-a", "node-b")
+		env.waitResolves(t, dnsEnvChangeName, DnsRecordTypeSRV, env.seeds())
+	})
+	requireSeeds(t, client, NewHost(env.hostC, env.portC).String())
+	env.requireServes(t, client)
+	if refreshGoroutine := client.cluster.seedRefresher.loopStarted.Get(); refreshGoroutine != (mode == DiscoveryExecutionThread) {
+		t.Errorf("refresh goroutine started %t in %v mode, want it only in thread mode", refreshGoroutine, mode)
+	}
+}
+
+// TestDnsEnv runs the DNS provider against the dns environment of
+// aerospike-client-conformance. Skips unless DNS_SERVER is set, as it is by
+// the environment's values file.
+func TestDnsEnv(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("DNS_SERVER")) == "" {
+		t.Skip("set DNS_SERVER by running in the aerospike-client-conformance dns environment")
+	}
+	env := dnsEnv{
+		providerEnvCluster: loadProviderEnvCluster(t, "dns"),
+		server:             requiredEnvValue(t, "DNS_SERVER"),
+		config:             requiredEnvValue(t, "CLIENT_CONFIG"),
+		script:             requiredEnvValue(t, "ENV_CTL"),
+		hostC:              requiredEnvValue(t, "NODE_C_HOST"),
+		portC:              requiredEnvPort(t, "NODE_C_PORT"),
+	}
+
+	t.Run("both nodes join through A records", func(t *testing.T) {
+		client := newProviderEnvClient(t, env.policy(env.provider(t, dnsEnvSeedsName, DnsRecordTypeA)))
+		requireSeeds(t, client, env.seeds()...)
+		env.requireServes(t, client)
+	})
+
+	t.Run("a DNS outage keeps the client serving", func(t *testing.T) {
+		client := newProviderEnvClient(t, env.policy(env.provider(t, dnsEnvSeedsName, DnsRecordTypeA)))
+		env.requireServes(t, client)
+		logs, stop := startLogCapture()
+		t.Cleanup(stop)
+
+		env.runScript(t, "stop-dns")
+		t.Cleanup(func() {
+			env.runScript(t, "start-dns")
+			env.waitResolves(t, dnsEnvSeedsName, DnsRecordTypeA, env.seeds())
+		})
+		for _, failure := range waitForLines(t, logs, dnsEnvRefreshFailed, 3) {
+			if !strings.Contains(failure, "DNS seed discovery failed for every name: "+dnsEnvSeedsName) {
+				t.Errorf("refresh failure %q, want every name of %s failed", failure, dnsEnvSeedsName)
+			}
+		}
+		requireSeeds(t, client, env.seeds()...)
+		env.requireServes(t, client)
+	})
+
+	t.Run("both nodes join through A records configured from YAML", func(t *testing.T) {
+		useProviderEnvConfig(t, env.config)
+		client := newProviderEnvClient(t, NewClientPolicy())
+		if provider := client.cluster.clientPolicy.Load().SeedProvider; seedProviderDisplayName(provider) != seedProviderNameDns {
+			t.Fatalf("seed provider %T, want the dns provider from %s", provider, env.config)
+		}
+		requireSeeds(t, client, env.seeds()...)
+		env.requireServes(t, client)
+	})
+
+	t.Run("a changed SRV record is picked up in thread mode", func(t *testing.T) {
+		env.requireChangedRecordPickedUp(t, DiscoveryExecutionThread)
+	})
+
+	t.Run("a changed SRV record is picked up in tend mode", func(t *testing.T) {
+		env.requireChangedRecordPickedUp(t, DiscoveryExecutionTend)
+	})
 }

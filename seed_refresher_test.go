@@ -20,10 +20,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	gg "github.com/onsi/ginkgo/v2"
@@ -360,6 +364,128 @@ func hostAddresses(hosts []*Host) []string {
 		addresses = append(addresses, host.String())
 	}
 	return addresses
+}
+
+// Live provider environments of aerospike-client-conformance give the client
+// no static seed, so every seed comes from the provider.
+const (
+	providerEnvRefreshInterval = time.Second
+	providerEnvWait            = 30 * time.Second
+	providerEnvKeys            = 100
+)
+
+// newProviderEnvClient builds a client with no static seed and closes it when
+// the test ends.
+func newProviderEnvClient(t *testing.T, policy *ClientPolicy) *Client {
+	t.Helper()
+	client, err := NewClientWithPolicyAndHost(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.Close)
+	return client
+}
+
+// requireSeeds waits until the client's seeds are exactly want, in any order.
+func requireSeeds(t *testing.T, client *Client, want ...string) {
+	t.Helper()
+	want = slices.Sorted(slices.Values(want))
+	seeds := func() []string { return slices.Sorted(slices.Values(hostAddresses(client.cluster.seedSnapshot()))) }
+	if !waitUntil(providerEnvWait, func() bool { return slices.Equal(seeds(), want) }) {
+		t.Fatalf("seeds %v, want %v", seeds(), want)
+	}
+}
+
+// useProviderEnvConfig makes clients read a fresh copy of the environment's
+// YAML file until the test ends. The file provider loads a file only when it
+// is newer than the last one it loaded, so reusing the path skips the config.
+func useProviderEnvConfig(t *testing.T, configPath string) {
+	t.Helper()
+	contents, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyPath := filepath.Join(t.TempDir(), filepath.Base(configPath))
+	if err := os.WriteFile(copyPath, contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	AEROSPIKE_CLIENT_CONFIG_URL = copyPath
+	t.Cleanup(func() { AEROSPIKE_CLIENT_CONFIG_URL = "" })
+}
+
+// providerEnvCluster is the two node cluster of a live provider environment.
+type providerEnvCluster struct {
+	namespace, set string
+	port           int
+	nodeA, hostA   string
+	nodeB, hostB   string
+}
+
+// loadProviderEnvCluster reads the cluster from the environment's values file.
+// Records go to set.
+func loadProviderEnvCluster(t *testing.T, set string) providerEnvCluster {
+	t.Helper()
+	if AEROSPIKE_CLIENT_CONFIG_URL != "" {
+		t.Fatal("AEROSPIKE_CLIENT_CONFIG_URL is set and would override the test config")
+	}
+	return providerEnvCluster{
+		namespace: requiredEnvValue(t, "ENV_NAMESPACE"),
+		set:       set,
+		port:      requiredEnvPort(t, "NODE_A_PORT"),
+		nodeA:     requiredEnvValue(t, "NODE_A_NAME"),
+		hostA:     requiredEnvValue(t, "NODE_A_HOST"),
+		nodeB:     requiredEnvValue(t, "NODE_B_NAME"),
+		hostB:     requiredEnvValue(t, "NODE_B_HOST"),
+	}
+}
+
+// policy runs discovery in thread mode with provider as the only seed source.
+func (cluster providerEnvCluster) policy(provider SeedCandidateProvider) *ClientPolicy {
+	policy := NewClientPolicy()
+	policy.UseServicesAlternate = true
+	policy.DiscoveryExecutionMode = DiscoveryExecutionThread
+	policy.DiscoveryRefreshInterval = providerEnvRefreshInterval
+	policy.SeedProvider = provider
+	return policy
+}
+
+func (cluster providerEnvCluster) seeds() []string {
+	return []string{NewHost(cluster.hostA, cluster.port).String(), NewHost(cluster.hostB, cluster.port).String()}
+}
+
+// requireServes waits until the client holds both nodes, each partition with
+// an active master, then writes and reads keys.
+func (cluster providerEnvCluster) requireServes(t *testing.T, client *Client) {
+	t.Helper()
+	nodeNames := slices.Sorted(slices.Values([]string{cluster.nodeA, cluster.nodeB}))
+	joined := waitUntil(providerEnvWait, func() bool {
+		if !slices.Equal(slices.Sorted(slices.Values(client.GetNodeNames())), nodeNames) {
+			return false
+		}
+		for _, master := range PartitionMasters(client, cluster.namespace) {
+			if master == nil || !master.IsActive() {
+				return false
+			}
+		}
+		return true
+	})
+	if !joined {
+		t.Fatalf("nodes %v, want %v with every partition of %s mastered", client.GetNodeNames(), nodeNames, cluster.namespace)
+	}
+	for i := range providerEnvKeys {
+		if err := putAndGetRecord(client, cluster.namespace, cluster.set, t.Name()+"-"+strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// waitForLines waits until at least count captured lines contain part.
+func waitForLines(t *testing.T, logs *warnLogCapture, part string, count int) []string {
+	t.Helper()
+	if !waitUntil(providerEnvWait, func() bool { return len(logs.linesNaming(part)) >= count }) {
+		t.Fatalf("fewer than %d log lines contain %q: %v", count, part, logs.snapshot())
+	}
+	return logs.linesNaming(part)
 }
 
 var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
