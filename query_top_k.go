@@ -22,7 +22,6 @@ import (
 	"slices"
 	"sync"
 
-	ParticleType "github.com/aerospike/aerospike-client-go/v8/types/particle_type"
 	Buffer "github.com/aerospike/aerospike-client-go/v8/utils/buffer"
 )
 
@@ -162,6 +161,8 @@ func (merger *topKMerger) results() []*Result {
 // Reading a Top-K record
 //-------------------------------------------------------
 
+// topKRawBin locates an undecoded bin in topKBinBytes: its name is
+// [nameStart:valueStart] and its value [valueStart:valueEnd].
 type topKRawBin struct {
 	particleType int
 	nameStart    int
@@ -170,7 +171,7 @@ type topKRawBin struct {
 }
 
 // mergeTopKRecord drops a record that can't enter the top k before decoding
-// its bins.
+// its bins. Only the order-by bins of a dropped record can fail the query.
 func (cmd *baseMultiCommand) mergeTopKRecord(key *Key, opCount int, generation, expiration uint32, bval int64) Error {
 	if err := cmd.readTopKBins(opCount); err != nil {
 		return err
@@ -180,7 +181,7 @@ func (cmd *baseMultiCommand) mergeTopKRecord(key *Key, opCount int, generation, 
 	}
 
 	merger := cmd.topKMerger
-	if cmd.topKRecordCanBeSkipped() {
+	if !cmd.orderByBinRepeats() {
 		firstValue, err := cmd.topKOrderByValue(merger.orderBy)
 		if err != nil {
 			return err
@@ -240,14 +241,12 @@ func (cmd *baseMultiCommand) readTopKBins(opCount int) Error {
 	return nil
 }
 
-// Skipping must not hide a decode error or a repeated order-by bin.
-func (cmd *baseMultiCommand) topKRecordCanBeSkipped() bool {
+// orderByBinRepeats reports whether an order-by bin appears more than once,
+// as it can in an operation query. Such a record is ranked from all its bins.
+func (cmd *baseMultiCommand) orderByBinRepeats() bool {
 	merger := cmd.topKMerger
 	firstCount, secondCount := 0, 0
 	for _, bin := range cmd.topKBins {
-		if !decodesWithoutError(bin.particleType, cmd.topKBinBytes[bin.valueStart:bin.valueEnd], cmd.rawCDT) {
-			return false
-		}
 		name := cmd.topKBinBytes[bin.nameStart:bin.valueStart]
 		if string(name) == merger.orderBy.binName {
 			firstCount++
@@ -256,22 +255,7 @@ func (cmd *baseMultiCommand) topKRecordCanBeSkipped() bool {
 			secondCount++
 		}
 	}
-	return firstCount <= 1 && secondCount <= 1
-}
-
-func decodesWithoutError(particleType int, value []byte, rawCDT bool) bool {
-	switch particleType {
-	case ParticleType.NULL, ParticleType.INTEGER, ParticleType.STRING, ParticleType.BLOB,
-		ParticleType.PHP_BLOB, ParticleType.BOOL, ParticleType.HLL:
-		return true
-	case ParticleType.FLOAT:
-		return len(value) >= 8
-	case ParticleType.VECTOR:
-		return validateVectorWire(value) == nil
-	case ParticleType.MAP, ParticleType.LIST:
-		return rawCDT
-	}
-	return false
+	return firstCount > 1 || secondCount > 1
 }
 
 func (cmd *baseMultiCommand) topKOrderByValue(spec orderBySpec) (orderByValue, Error) {
@@ -279,7 +263,7 @@ func (cmd *baseMultiCommand) topKOrderByValue(spec orderBySpec) (orderByValue, E
 		if string(cmd.topKBinBytes[bin.nameStart:bin.valueStart]) != spec.binName {
 			continue
 		}
-		value, err := bytesToParticleRaw(bin.particleType, cmd.topKBinBytes, bin.valueStart, bin.valueEnd-bin.valueStart, cmd.rawCDT)
+		value, err := bytesToParticleRaw(bin.particleType, cmd.topKBinBytes[bin.valueStart:bin.valueEnd], 0, bin.valueEnd-bin.valueStart, cmd.rawCDT)
 		if err != nil {
 			return orderByValue{}, err
 		}
@@ -291,7 +275,7 @@ func (cmd *baseMultiCommand) topKOrderByValue(spec orderBySpec) (orderByValue, E
 func (cmd *baseMultiCommand) decodeTopKBins() (BinMap, Error) {
 	var bins BinMap
 	for _, bin := range cmd.topKBins {
-		value, err := bytesToParticleRaw(bin.particleType, cmd.topKBinBytes, bin.valueStart, bin.valueEnd-bin.valueStart, cmd.rawCDT)
+		value, err := bytesToParticleRaw(bin.particleType, cmd.topKBinBytes[bin.valueStart:bin.valueEnd], 0, bin.valueEnd-bin.valueStart, cmd.rawCDT)
 		if err != nil {
 			return nil, err
 		}
