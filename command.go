@@ -3445,19 +3445,13 @@ func (cmd *baseCommand) writeBatchReadOperations(ops []*Operation, readAttr int)
 
 func (cmd *baseCommand) writeOperationForOperation(operation *Operation) Error {
 	nameLength, valid := cmd.writeAndValidateBinName(operation.binName)
-	switch operation.opType {
-	case _READ, _READ_HEADER, _TOUCH, _DELETE:
-		if nameLength > maxBinNameLength {
-			return newError(types.BIN_NAME_TOO_LONG, fmt.Sprintf("Bin name `%s` too long, it cannot be longer than %d bytes.", operation.binName, maxBinNameLength))
+	// SelectByPath/ModifyByPath: reject empty or long names, matching Java.
+	if operation.opSubType == cdtOperationTypeSELECT {
+		if !valid || nameLength == 0 {
+			return newError(types.PARAMETER_ERROR, fmt.Sprintf("binName cannot be empty or exceed %d characters", maxBinNameLength))
 		}
-	case _CDT_READ, _CDT_MODIFY:
-		if !valid {
-			return newError(types.PARAMETER_ERROR, fmt.Sprintf("binName cannot exceed %d characters", maxBinNameLength))
-		}
-	default:
-		if !valid {
-			return newError(types.BIN_NAME_TOO_LONG, fmt.Sprintf("Bin name `%s` too long, it cannot be longer than %d bytes.", operation.binName, maxBinNameLength))
-		}
+	} else if !valid {
+		return newError(types.BIN_NAME_TOO_LONG, fmt.Sprintf("Bin name `%s` too long, it cannot be longer than %d bytes.", operation.binName, maxBinNameLength))
 	}
 
 	if operation.encoder == nil {

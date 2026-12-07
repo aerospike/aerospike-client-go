@@ -371,6 +371,46 @@ var _ = gg.Describe("Aerospike", func() {
 				gm.Expect(err.Matches(types.BIN_NAME_TOO_LONG)).To(gm.BeTrue())
 			})
 
+			gg.It("Operate with List and Map ops", func() {
+				const binName16 = "abcdefghijklmnop"
+
+				_, err := client.Operate(nil, key, as.ListAppendOp(binName16, 1))
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(err.Matches(types.BIN_NAME_TOO_LONG)).To(gm.BeTrue())
+
+				_, err = client.Operate(nil, key, as.ListSizeOp(binName16))
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(err.Matches(types.BIN_NAME_TOO_LONG)).To(gm.BeTrue())
+
+				_, err = client.Operate(nil, key, as.MapSizeOp(binName16))
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(err.Matches(types.BIN_NAME_TOO_LONG)).To(gm.BeTrue())
+			})
+
+			gg.It("Operate with SelectByPath and ModifyByPath", func() {
+				for _, binName := range []string{"", "abcdefghijklmnop"} {
+					_, err := client.Operate(nil, key, as.SelectByPath(binName, as.EXP_PATH_SELECT_VALUE))
+					gm.Expect(err).To(gm.HaveOccurred())
+					gm.Expect(err.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+					gm.Expect(err.Error()).To(gm.ContainSubstring("binName cannot be empty or exceed 15 characters"))
+
+					_, err = client.Operate(nil, key, as.ModifyByPath(binName, as.EXP_PATH_MODIFY_DEFAULT, as.ExpIntVal(1)))
+					gm.Expect(err).To(gm.HaveOccurred())
+					gm.Expect(err.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+					gm.Expect(err.Error()).To(gm.ContainSubstring("binName cannot be empty or exceed 15 characters"))
+				}
+			})
+
+			gg.It("Operate with an empty bin name on List ops is not rejected client side", func() {
+				lkey, err := as.NewKey(ns, set, randString(50))
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+
+				_, err = client.Operate(nil, lkey, as.ListAppendOp("", 1))
+				if err != nil {
+					gm.Expect(err.Matches(types.PARAMETER_ERROR, types.BIN_NAME_TOO_LONG)).To(gm.BeFalse())
+				}
+			})
+
 			gg.It("BatchGetOperate", func() {
 				_, err := client.BatchGetOperate(nil, []*as.Key{key}, as.GetBinOp(longBinName))
 				gm.Expect(err).To(gm.HaveOccurred())
