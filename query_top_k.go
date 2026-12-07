@@ -181,20 +181,18 @@ func (cmd *baseMultiCommand) mergeTopKRecord(key *Key, opCount int, generation, 
 	}
 
 	merger := cmd.topKMerger
-	if !cmd.orderByBinRepeats() {
-		firstValue, err := cmd.topKOrderByValue(merger.orderBy)
-		if err != nil {
+	firstValue, err := cmd.topKOrderByValue(merger.orderBy)
+	if err != nil {
+		return err
+	}
+	var secondValue orderByValue
+	if merger.hasThenOrderBy {
+		if secondValue, err = cmd.topKOrderByValue(merger.thenOrderBy); err != nil {
 			return err
 		}
-		var secondValue orderByValue
-		if merger.hasThenOrderBy {
-			if secondValue, err = cmd.topKOrderByValue(merger.thenOrderBy); err != nil {
-				return err
-			}
-		}
-		if !merger.admits(key.digest, firstValue, secondValue) {
-			return nil
-		}
+	}
+	if !merger.admits(key.digest, firstValue, secondValue) {
+		return nil
 	}
 
 	bins, err := cmd.decodeTopKBins()
@@ -239,23 +237,6 @@ func (cmd *baseMultiCommand) readTopKBins(opCount int) Error {
 		})
 	}
 	return nil
-}
-
-// orderByBinRepeats reports whether an order-by bin appears more than once,
-// as it can in an operation query. Such a record is ranked from all its bins.
-func (cmd *baseMultiCommand) orderByBinRepeats() bool {
-	merger := cmd.topKMerger
-	firstCount, secondCount := 0, 0
-	for _, bin := range cmd.topKBins {
-		name := cmd.topKBinBytes[bin.nameStart:bin.valueStart]
-		if string(name) == merger.orderBy.binName {
-			firstCount++
-		}
-		if merger.hasThenOrderBy && string(name) == merger.thenOrderBy.binName {
-			secondCount++
-		}
-	}
-	return firstCount > 1 || secondCount > 1
 }
 
 func (cmd *baseMultiCommand) topKOrderByValue(spec orderBySpec) (orderByValue, Error) {
