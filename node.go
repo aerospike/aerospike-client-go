@@ -63,8 +63,7 @@ type Node struct {
 	// goroutine only.
 	advertisedHosts       []byte
 	advertisedDefaultPort int
-	// dialedHost is the address the node answered on when it was validated.
-	// It differs from host when load balancer detection replaced host.
+	// dialedHost is the IP address the node was validated on and new connections dial.
 	dialedHost  *Host
 	aliases     iatomic.TypedVal[[]*Host]
 	stats       nodeStats
@@ -525,7 +524,7 @@ func (nd *Node) newConnection(overrideThreshold bool) (*Connection, Error) {
 	}
 
 	nd.stats.ConnectionsAttempts.IncrementAndGet()
-	conn, err := NewConnection(clusterClientPolicy, nd.host)
+	conn, err := NewConnection(clusterClientPolicy, nd.dialHost())
 	if err != nil {
 		nd.incrErrorCount()
 		nd.connectionCount.DecrementAndGet()
@@ -647,6 +646,14 @@ func (nd *Node) PutConnection(conn *Connection) {
 // InvalidateConnection closes and discards a connection from the pool.
 func (nd *Node) InvalidateConnection(conn *Connection) {
 	conn.Close()
+}
+
+// dialHost returns the address new connections to the node dial.
+func (nd *Node) dialHost() *Host {
+	if nd.dialedHost != nil {
+		return nd.dialedHost
+	}
+	return nd.host
 }
 
 // GetHost retrieves host for the node.

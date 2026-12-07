@@ -53,8 +53,7 @@ type nodeValidator struct {
 	name        string
 	aliases     []*Host
 	primaryHost *Host
-	// dialedHost is the alias that answered as the node, before load
-	// balancer detection replaces primaryHost.
+	// dialedHost is the IP address the validating connection reached.
 	dialedHost       *Host
 	failoverHostname string
 
@@ -307,13 +306,12 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 	clientPolicy := *cluster.clientPolicy.Load()
 	clientPolicy.Timeout = timeout
 	deadline := time.Now().Add(timeout)
-	dialed := alias
-
 	conn, err := NewConnection(&clientPolicy, alias)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
+	dialed := conn.remoteHost(alias)
 
 	if boundLoginAndInfo {
 		remaining := time.Until(deadline)
@@ -473,6 +471,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 					}
 
 					alias = h
+					dialed = hconn.remoteHost(h)
 					ndv.aliases = hostAddress
 					// The seed hostname names the load balancer, not this node.
 					ndv.failoverHostname = ""

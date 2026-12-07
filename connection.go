@@ -240,6 +240,21 @@ func NewConnection(policy *ClientPolicy, host *Host) (*Connection, Error) {
 	return conn, nil
 }
 
+// remoteHost returns the IP address and port the connection is connected to, keeping host's TLS name.
+func (ctn *Connection) remoteHost(host *Host) *Host {
+	remote, ok := ctn.conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return host
+	}
+	address := remote.IP.String()
+	if remote.Zone != "" {
+		address += "%" + remote.Zone
+	}
+	remoteHost := NewHost(address, remote.Port)
+	remoteHost.TLSName = host.TLSName
+	return remoteHost
+}
+
 // Write writes the slice to the connection buffer.
 func (ctn *Connection) Write(buf []byte) (total int, aerr Error) {
 	var err error

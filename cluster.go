@@ -828,7 +828,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		return
 	}
 
-	address := nextMoveAddress(addresses, node.moveAddress, node.host.Name)
+	address := nextMoveAddress(addresses, node.moveAddress, node.dialHost().Name)
 	if address == "" {
 		return
 	}
