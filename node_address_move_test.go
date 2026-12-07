@@ -874,6 +874,23 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(elapsed).To(gm.BeNumerically("<", interval+300*time.Millisecond))
 		})
 
+		gg.It("reports the validation failure, not a timeout, when an address connected", func() {
+			hung := requireHung(1)
+			const interval = 300 * time.Millisecond
+			cluster := openCluster(4*time.Second, interval)
+			startServer(first, port, nodeB)
+			policy := cluster.clientPolicy.Load().copy()
+			policy.ClusterName = "other-cluster"
+			cluster.clientPolicy.Store(policy)
+
+			_, err, elapsed := validate(cluster, registerHostname("mismatch", first, hung[0]))
+
+			gm.Expect(err).To(gm.HaveOccurred())
+			gm.Expect(err.(*AerospikeError).ResultCode).To(gm.Equal(types.CLUSTER_NAME_MISMATCH_ERROR))
+			gm.Expect(err.Error()).ToNot(gm.ContainSubstring("No connection to"))
+			gm.Expect(elapsed).To(gm.BeNumerically(">=", interval), "the hung address is tried until the tend interval")
+		})
+
 		gg.It("connects a hostname with one address as before", func() {
 			hung := requireHung(1)
 			const timeout = time.Second

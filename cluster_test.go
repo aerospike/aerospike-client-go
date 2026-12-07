@@ -999,6 +999,13 @@ var _ = gg.Describe("Node removal with services-alternate", gg.Label("discovery"
 		tends(client, 3)
 		gm.Expect(client.GetNodeNames()).To(gm.ConsistOf(nodeA, nodeC), "stopped node not removed")
 
+		// C loses its alternate address but keeps answering, so it stays.
+		a.setAlternatePeers(peersFor(loopback, []string{nodeA}, []int{a.port()}, 0))
+		c.setAlternatePeers(peersFor(loopback, []string{nodeA, nodeC}, []int{a.port(), c.port()}, 1))
+		tends(client, 3)
+		gm.Expect(client.GetNodeNames()).To(gm.ConsistOf(nodeA, nodeC), "healthy node without an alternate address removed")
+		gm.Expect(logs.linesNaming(nodeC)).To(gm.ContainElement(gm.ContainSubstring("has no alternate-access-address")))
+
 		advertise([]*stubNodeServer{a, c, d})
 		tends(client, 1)
 		gm.Expect(client.GetNodeNames()).To(gm.ConsistOf(nodeA, nodeC, nodeD), "node not added after its alternate address was configured")

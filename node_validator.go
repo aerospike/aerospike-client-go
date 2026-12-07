@@ -140,6 +140,7 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 	deadline := time.Now().Add(policy.TendInterval)
 
 	remaining := ndv.aliases
+	connected := false
 	var resultErr Error
 	for {
 		var alias *Host
@@ -147,6 +148,7 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 		if alias == nil {
 			break
 		}
+		connected = true
 		if err := ndv.validateAlias(cluster, alias); err != nil {
 			resultErr = chainErrors(err, resultErr)
 			logger.Logger.Debug("Aliases %s failed: %s", alias, err)
@@ -155,7 +157,8 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 		return nil
 	}
 
-	if len(remaining) > 0 {
+	// A validation failure is the cause when an address connected.
+	if !connected && (len(remaining) > 0 || !time.Now().Before(deadline)) {
 		resultErr = chainErrors(newError(types.TIMEOUT, fmt.Sprintf("No connection to %s completed for %d addresses within %s", host, len(ndv.aliases), policy.TendInterval)), resultErr)
 	}
 	return resultErr
