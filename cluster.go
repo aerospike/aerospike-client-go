@@ -719,7 +719,7 @@ func (clstr *Cluster) healthyNodeThisTend(ps *peers, host *Host, skipNodeName st
 func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
 	for _, node := range nodes {
 		if node.name != skipNodeName && node.active.Get() && node.failures.Get() == 0 &&
-			(sameHost(node.host, host) || (node.dialedHost != nil && sameHost(node.dialedHost, host))) {
+			(sameHost(node.host, host) || (node.connectHost != nil && sameHost(node.connectHost, host))) {
 			return node
 		}
 	}

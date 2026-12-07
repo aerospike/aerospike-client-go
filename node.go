@@ -63,8 +63,8 @@ type Node struct {
 	// goroutine only.
 	advertisedHosts       []byte
 	advertisedDefaultPort int
-	// dialedHost is the IP address the node was validated on and new connections dial.
-	dialedHost  *Host
+	// connectHost is the IP address the node was validated on and new connections dial.
+	connectHost *Host
 	aliases     iatomic.TypedVal[[]*Host]
 	stats       nodeStats
 	sessionInfo iatomic.TypedVal[*sessionInfo]
@@ -105,7 +105,7 @@ func newNode(cluster *Cluster, nv *nodeValidator) *Node {
 		cluster:          cluster,
 		name:             nv.name,
 		host:             nv.primaryHost,
-		dialedHost:       nv.dialedHost,
+		connectHost:      nv.connectHost,
 		failoverHostname: nv.failoverHostname,
 
 		features:      nv.features,
@@ -650,8 +650,8 @@ func (nd *Node) InvalidateConnection(conn *Connection) {
 
 // dialHost returns the address new connections to the node dial.
 func (nd *Node) dialHost() *Host {
-	if nd.dialedHost != nil {
-		return nd.dialedHost
+	if nd.connectHost != nil {
+		return nd.connectHost
 	}
 	return nd.host
 }

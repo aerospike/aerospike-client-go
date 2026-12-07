@@ -53,8 +53,8 @@ type nodeValidator struct {
 	name        string
 	aliases     []*Host
 	primaryHost *Host
-	// dialedHost is the IP address the validating connection reached.
-	dialedHost       *Host
+	// connectHost is the IP address the validating connection reached.
+	connectHost      *Host
 	failoverHostname string
 
 	seedOnlyCluster    bool
@@ -492,7 +492,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 	}
 
 	ndv.name = nodeName
-	ndv.dialedHost = dialed
+	ndv.connectHost = dialed
 	ndv.primaryHost = alias
 
 	return nil

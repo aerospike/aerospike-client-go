@@ -53,7 +53,7 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 			continue
 		}
 
-		if owner := clstr.healthyNodeThisTend(ps, nv.dialedHost, p.nodeName, sameSocket); owner != nil {
+		if owner := clstr.healthyNodeThisTend(ps, nv.connectHost, p.nodeName, sameSocket); owner != nil {
 			shared = append(shared, sharedAddress{host: host, owner: owner.name})
 			notTried = p.hosts[i+1:]
 			collided = true
