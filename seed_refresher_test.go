@@ -851,6 +851,28 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(err.Error()).To(gm.ContainSubstring("DNS seed provider timeout 200ms must be less or equal to the discovery tend refresh deadline 100ms"))
 		})
 
+		gg.It("accepts a dns timeout up to the tend refresh deadline, rejects one just above it, and accepts a larger one once the deadline is raised", func() {
+			policy := NewClientPolicy()
+			policy.SeedProvider = dnsTimeoutProvider(100 * time.Millisecond)
+			policy.DiscoveryExecutionMode = DiscoveryExecutionTend
+			policy.DiscoveryTendRefreshDeadline = 100 * time.Millisecond
+
+			_, err := newSeedRefresher(policy, staticSeeds, func([]*Host) {})
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+
+			policy.SeedProvider = dnsTimeoutProvider(101 * time.Millisecond)
+
+			_, err = newSeedRefresher(policy, staticSeeds, func([]*Host) {})
+			gm.Expect(err).To(gm.HaveOccurred())
+			gm.Expect(err.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+			gm.Expect(err.Error()).To(gm.ContainSubstring("DNS seed provider timeout 101ms must be less or equal to the discovery tend refresh deadline 100ms"))
+
+			policy.DiscoveryTendRefreshDeadline = 200 * time.Millisecond
+
+			_, err = newSeedRefresher(policy, staticSeeds, func([]*Host) {})
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+		})
+
 		gg.It("does not check dns timeout against the tend deadline in thread mode", func() {
 			provider := dnsTimeoutProvider(200 * time.Millisecond)
 			policy := threadClientPolicy(provider, 0)
