@@ -25,13 +25,16 @@ type VectorDistanceMetric int
 
 const (
 	// VectorEuclideanSquared is the squared Euclidean (L2) distance, without
-	// taking the square root. Smaller values indicate closer vectors.
+	// taking the square root. Smaller values indicate closer vectors, so rank
+	// nearest first with OrderAsc.
 	VectorEuclideanSquared VectorDistanceMetric = 0
-	// VectorDotProduct is the dot product. Larger values indicate closer vectors.
+	// VectorDotProduct is the dot product. Larger values indicate closer
+	// vectors, so rank nearest first with OrderDesc.
 	VectorDotProduct VectorDistanceMetric = 1
 	// VectorCosineSimilarity is cosine similarity. It returns 1 for vectors
 	// pointing in the same direction and 0 if either vector is all zeros.
-	// Larger values indicate greater similarity.
+	// Larger values indicate greater similarity, so rank nearest first with
+	// OrderDesc.
 	VectorCosineSimilarity VectorDistanceMetric = 2
 )
 
