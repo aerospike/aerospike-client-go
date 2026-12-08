@@ -617,7 +617,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 	byName := make(map[string][]*peer, len(candidates))
 	for _, candidate := range candidates {
 		if nv := candidate.validated; nv != nil {
-			address := socketKey(nv.primaryHost)
+			address := socketKey(nv.validatedSocket())
 			byAddress[address] = append(byAddress[address], candidate)
 			byName[nv.name] = append(byName[nv.name], candidate)
 		}
@@ -630,7 +630,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 			continue
 		}
 
-		address := socketKey(nv.primaryHost)
+		address := socketKey(nv.validatedSocket())
 		if existing := clstr.findNodeByName(nv.name); existing != nil && existing.name != candidate.nodeName {
 			clstr.warnAddressCollision(candidate.nodeName, existing.name, nv.primaryHost)
 			continue

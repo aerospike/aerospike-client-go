@@ -158,6 +158,36 @@ var _ = gg.Describe("Translation collision detection", gg.Label("discovery"), fu
 		gg.Entry("IPv6 with and without a zone", "fe80::11%eth0", "fe80::11"),
 		gg.Entry("IPv6 on two zones", "fe80::11%eth0", "fe80::11%eth1"),
 	)
+
+	gg.It("adds neither of two peers that validated on one IP address when one reached it through a hostname", func() {
+		cluster := &Cluster{translatorName: "static-map", nodesMap: *sm.New[string, *Node](4), clientPolicy: new(atomic.Pointer[ClientPolicy])}
+		cluster.clientPolicy.Store(NewClientPolicy())
+
+		const sharedIP = "10.0.1.11"
+		tendPeers := newPeers(8, 8)
+		tendPeers.appendPeers([]*peer{
+			newTestPeer("B", NewHost("b.collide.test", 3000)),
+			newTestPeer("C", NewHost(sharedIP, 3000)),
+			newTestPeer("D", NewHost("d.collide.test", 3000)),
+		})
+		connected := map[string]string{"B": sharedIP, "C": sharedIP, "D": "10.0.1.99"}
+		candidates := tendPeers.peers()
+		for _, candidate := range candidates {
+			candidate.validated = &nodeValidator{
+				name:        candidate.nodeName,
+				primaryHost: candidate.hosts[0],
+				connectHost: NewHost(connected[candidate.nodeName], 3000),
+			}
+		}
+
+		added := cluster.addValidatedPeers(tendPeers, candidates)
+
+		gm.Expect(added).To(gm.HaveLen(1), "only the peer on its own IP address should be added")
+		gm.Expect(added[0].name).To(gm.Equal("D"))
+		gm.Expect(tendPeers.nodes()).To(gm.HaveKey("D"))
+		gm.Expect(tendPeers.nodes()).ToNot(gm.HaveKey("B"))
+		gm.Expect(tendPeers.nodes()).ToNot(gm.HaveKey("C"))
+	})
 })
 
 // nodeNameViewTranslator sends every advertised address of a node to that

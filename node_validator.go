@@ -498,6 +498,15 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 	return nil
 }
 
+// validatedSocket returns the address the validating connection reached, or
+// primaryHost when it is not known.
+func (ndv *nodeValidator) validatedSocket() *Host {
+	if ndv.connectHost != nil {
+		return ndv.connectHost
+	}
+	return ndv.primaryHost
+}
+
 func (ndv *nodeValidator) setFeatures(alias *Host) Error {
 	if ndv.serverVersion.IsGreaterOrEqual(version.ServerVersionPScan) {
 		ndv.features |= _SUPPORTS_PARTITION_SCAN
