@@ -53,12 +53,10 @@ type Node struct {
 	name     string
 	host     *Host
 	hostName string
-	// lookupName is the DNS name used to create this node when the seed or
-	// peer was not an IP. Empty for IP literals.
-	lookupName string
-	// moveAddress is the last address of lookupName tried by moveFailedNode.
-	// Cleared by a successful Refresh. Refresh and moveFailedNode never run
-	// concurrently for one node, so it needs no lock.
+	// failoverHostname is resolved again to find a failed node.
+	failoverHostname string
+	// moveAddress is the last failoverHostname address tried, cleared on refresh.
+	// Refresh and the move never overlap, so it needs no lock.
 	moveAddress string
 	// advertisedHosts is the host list the server last advertised for this
 	// node, before translation, or nil before it is first recorded. Only
@@ -104,11 +102,11 @@ type Node struct {
 func newNode(cluster *Cluster, nv *nodeValidator) *Node {
 	clusterClientPolicy := cluster.clientPolicy.Load()
 	newNode := &Node{
-		cluster:    cluster,
-		name:       nv.name,
-		host:       nv.primaryHost,
-		dialedHost: nv.dialedHost,
-		lookupName: nv.lookupName,
+		cluster:          cluster,
+		name:             nv.name,
+		host:             nv.primaryHost,
+		dialedHost:       nv.dialedHost,
+		failoverHostname: nv.failoverHostname,
 
 		features:      nv.features,
 		serverVersion: nv.serverVersion,

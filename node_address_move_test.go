@@ -278,7 +278,7 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 		old := nodeNamed(opened, nodeA)
 		gm.Expect(old).ToNot(gm.BeNil())
 		gm.Expect(old.host.Name).To(gm.Equal(first.String()))
-		gm.Expect(old.lookupName).To(gm.Equal(hostname))
+		gm.Expect(old.failoverHostname).To(gm.Equal(hostname))
 
 		startServer(second, port, nodeA)
 		begin := time.Now()
@@ -765,7 +765,7 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			opened := connectWith(first.String(), portA, 500*time.Millisecond, time.Hour)
 			gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
 			old := nodeNamed(opened, nodeB)
-			gm.Expect(old.lookupName).To(gm.Equal(hostB))
+			gm.Expect(old.failoverHostname).To(gm.Equal(hostB))
 			gm.Expect(old.host.IsLocalhost()).To(gm.BeFalse())
 
 			startServer(second, portB, nodeB).setPeers(peersOfB)
@@ -778,7 +778,7 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(nodeOnAddress(opened, nodeB, second)).To(gm.BeTrue())
 			gm.Expect(old.IsActive()).To(gm.BeFalse())
 			gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
-			gm.Expect(nodeNamed(opened, nodeB).lookupName).To(gm.Equal(hostB))
+			gm.Expect(nodeNamed(opened, nodeB).failoverHostname).To(gm.Equal(hostB))
 		})
 
 		gg.It("does not replace a node with itself when its hostname still resolves only to the failed address", func() {
@@ -787,7 +787,7 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			live := startServer(first, port, nodeA)
 			opened := connectWith(hostname, port, 500*time.Millisecond, time.Hour)
 			old := nodeNamed(opened, nodeA)
-			gm.Expect(old.lookupName).To(gm.Equal(hostname))
+			gm.Expect(old.failoverHostname).To(gm.Equal(hostname))
 
 			lookups := lookupCount(hostname)
 			live.close()

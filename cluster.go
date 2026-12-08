@@ -791,11 +791,11 @@ const moveFailedTends = 3
 // per tend, bounded by moveTimeout, so a dead or silent address cannot stall
 // the tend.
 func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.Guard[partitionMap]) {
-	if node.failures.Get() < moveFailedTends || !node.active.Get() || node.lookupName == "" {
+	if node.failures.Get() < moveFailedTends || !node.active.Get() || node.failoverHostname == "" {
 		return
 	}
 
-	addresses, err := lookupHost(node.lookupName)
+	addresses, err := lookupHost(node.failoverHostname)
 	if err != nil || len(addresses) == 0 {
 		return
 	}
@@ -810,16 +810,16 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	host := NewHost(address, node.host.Port)
 	host.TLSName = node.host.TLSName
 	nv := nodeValidator{
-		aliases:         []*Host{host},
-		seedOnlyCluster: clientPolicy.SeedOnlyCluster,
-		lookupName:      node.lookupName,
+		aliases:          []*Host{host},
+		seedOnlyCluster:  clientPolicy.SeedOnlyCluster,
+		failoverHostname: node.failoverHostname,
 	}
 	if err := nv.validateAliasWithin(clstr, host, moveTimeout(clientPolicy), true); err != nil {
-		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.lookupName, err)
+		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.failoverHostname, err)
 		return
 	}
 	if nv.name != node.name {
-		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, node.lookupName, nv.name, node.name)
+		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, node.failoverHostname, nv.name, node.name)
 		return
 	}
 	// Moves run before peers are parsed, so the nodes added so far this tend
@@ -839,7 +839,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	if !peers.containsNodeToRemove(node) {
 		peers.addNodesToRemove(node)
 	}
-	logger.Logger.Info("Move node %s %s from %s to %s", node.name, node.lookupName, node.host, replacement.host)
+	logger.Logger.Info("Move node %s %s from %s to %s", node.name, node.failoverHostname, node.host, replacement.host)
 }
 
 // nextMoveAddress returns the address after last in addresses, wrapping and
@@ -896,7 +896,7 @@ func (clstr *Cluster) peerExists(peers *peers, peer *peer) bool {
 			if host.Port == node.host.Port {
 				// A node on a hostname with several addresses is moved by
 				// moveFailedNode only.
-				if host.Name == node.host.Name || (node.hostName != "" && host.Name == node.hostName) || (node.lookupName != "" && host.Name == node.lookupName) {
+				if host.Name == node.host.Name || (node.hostName != "" && host.Name == node.hostName) || (node.failoverHostname != "" && host.Name == node.failoverHostname) {
 					// Main node host is also the same as one of the peer hosts.
 					// Peer should not be added.
 					if host.IsLocalhost() {
@@ -1014,12 +1014,10 @@ func (clstr *Cluster) getPartitions() partitionMap {
 	return clstr.partitionWriteMap.Get()
 }
 
-// seedTarget is one address to dial from a seed. lookupName is the original
-// hostname when the seed was not an IP so moveFailedNode can retry other
-// addresses of that name.
+// seedTarget is one address to dial from a seed, with the seed hostname it came from.
 type seedTarget struct {
-	host       *Host
-	lookupName string
+	host             *Host
+	failoverHostname string
 }
 
 func (seed seedTarget) String() string {
@@ -1048,7 +1046,7 @@ func discoverSeedIPs(seeds []*Host) []seedTarget {
 		for i := range addresses {
 			host := *seed
 			host.Name = addresses[i]
-			res = append(res, seedTarget{host: &host, lookupName: seed.Name})
+			res = append(res, seedTarget{host: &host, failoverHostname: seed.Name})
 		}
 	}
 	return res
@@ -1082,8 +1080,8 @@ func (clstr *Cluster) seedNodes(seedArrayCopy []*Host) (newSeedsFound bool, errC
 		go func(index int, seed seedTarget) {
 			nodesToAdd := make(nodesToAddT, 128)
 			nv := nodeValidator{
-				seedOnlyCluster: clusterClientPolicy.SeedOnlyCluster,
-				lookupName:      seed.lookupName,
+				seedOnlyCluster:  clusterClientPolicy.SeedOnlyCluster,
+				failoverHostname: seed.failoverHostname,
 			}
 			err := nv.seedNodes(clstr, seed.host, nodesToAdd)
 			if err != nil {

@@ -55,8 +55,8 @@ type nodeValidator struct {
 	primaryHost *Host
 	// dialedHost is the alias that answered as the node, before load
 	// balancer detection replaces primaryHost.
-	dialedHost *Host
-	lookupName string
+	dialedHost       *Host
+	failoverHostname string
 
 	seedOnlyCluster    bool
 	detectLoadBalancer bool
@@ -261,7 +261,7 @@ func (ndv *nodeValidator) setAliases(host *Host) Error {
 		aliases[0].TLSName = host.TLSName
 		ndv.aliases = aliases
 	} else {
-		ndv.lookupName = host.Name
+		ndv.failoverHostname = host.Name
 		addresses, err := lookupHost(host.Name)
 		if err != nil {
 			logger.Logger.Error("Host lookup failed with error: %s", err.Error())
