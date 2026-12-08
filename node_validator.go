@@ -144,7 +144,7 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 
 	var validationErr Error
 	for alias, socket := attempt.next(); alias != nil; alias, socket = attempt.next() {
-		if err := ndv.validateAliasWithin(cluster, alias, socket, policy.Timeout/2, false); err != nil {
+		if err := ndv.validateOnSocket(cluster, alias, socket); err != nil {
 			logger.Logger.Debug("Aliases %s failed: %s", alias, err)
 			if validationErr == nil {
 				validationErr = err
@@ -299,44 +299,60 @@ func (ndv *nodeValidator) setAliases(host *Host) Error {
 }
 
 func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
-	return ndv.validateAliasWithin(cluster, alias, nil, cluster.clientPolicy.Load().Timeout/2, false)
-}
-
-// validateAliasWithin validates alias with timeout bounding the dial. A non-nil
-// socket already connected to alias is used instead of dialing. With
-// boundLoginAndInfo, the same deadline also bounds the login and info requests.
-func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, socket net.Conn, timeout time.Duration, boundLoginAndInfo bool) Error {
 	clientPolicy := *cluster.clientPolicy.Load()
-	clientPolicy.Timeout = timeout
-	deadline := time.Now().Add(timeout)
-	var conn *Connection
-	var err Error
-	if socket != nil {
-		conn, err = newConnectionFromSocket(&clientPolicy, alias, socket)
-	} else {
-		conn, err = NewConnection(&clientPolicy, alias)
-	}
+	clientPolicy.Timeout /= 2
+	conn, err := NewConnection(&clientPolicy, alias)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	dialed := conn.remoteHost(alias)
+	return ndv.validateNodeOn(cluster, &clientPolicy, conn, alias)
+}
 
-	if boundLoginAndInfo {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return newError(types.TIMEOUT, fmt.Sprintf("Validation of %s did not complete within %s", alias, timeout))
-		}
-		clientPolicy.LoginTimeout = remaining
-		if err := conn.SetTimeout(deadline, 0); err != nil {
-			return err
-		}
+// validateOnSocket validates alias over socket, already connected to it.
+func (ndv *nodeValidator) validateOnSocket(cluster *Cluster, alias *Host, socket net.Conn) Error {
+	clientPolicy := *cluster.clientPolicy.Load()
+	clientPolicy.Timeout /= 2
+	conn, err := newConnectionFromSocket(&clientPolicy, alias, socket)
+	if err != nil {
+		return err
 	}
+	defer conn.Close()
+	return ndv.validateNodeOn(cluster, &clientPolicy, conn, alias)
+}
+
+// validateMoveAddress validates alias as the new address of a moved node,
+// failing unless the dial, login and info requests all finish within timeout.
+func (ndv *nodeValidator) validateMoveAddress(cluster *Cluster, alias *Host, timeout time.Duration) Error {
+	clientPolicy := *cluster.clientPolicy.Load()
+	clientPolicy.Timeout = timeout
+	deadline := time.Now().Add(timeout)
+	conn, err := NewConnection(&clientPolicy, alias)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return newError(types.TIMEOUT, fmt.Sprintf("Validation of %s did not complete within %s", alias, timeout))
+	}
+	clientPolicy.LoginTimeout = remaining
+	if err := conn.SetTimeout(deadline, 0); err != nil {
+		return err
+	}
+	return ndv.validateNodeOn(cluster, &clientPolicy, conn, alias)
+}
+
+// validateNodeOn validates the node answering on conn and records it as the node
+// to add, pinned to the address conn reached.
+func (ndv *nodeValidator) validateNodeOn(cluster *Cluster, clientPolicy *ClientPolicy, conn *Connection, alias *Host) Error {
+	dialed := conn.remoteHost(alias)
 
 	if clientPolicy.RequiresAuthentication() {
 		// need to authenticate
 		acmd := newLoginCommand(conn.dataBuffer)
-		err = acmd.login(&clientPolicy, conn, cluster.Password())
+		err := acmd.login(clientPolicy, conn, cluster.Password())
 		if err != nil {
 			return err
 		}
@@ -462,7 +478,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, soc
 				logger.Logger.Info("Host `%s` seems to be a load balancer. It is going to be replace by `%v`", alias.String(), hostAddress[0])
 				// try to connect to the aliases, and coose the first one that connects
 				for _, h := range hostAddress {
-					hconn, err := NewConnection(&clientPolicy, h)
+					hconn, err := NewConnection(clientPolicy, h)
 					if err != nil {
 						continue
 					}
@@ -471,7 +487,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, soc
 					if clientPolicy.RequiresAuthentication() {
 						// need to authenticate
 						acmd := newLoginCommand(hconn.dataBuffer)
-						err = acmd.login(&clientPolicy, hconn, cluster.Password())
+						err = acmd.login(clientPolicy, hconn, cluster.Password())
 						if err != nil {
 							continue
 						}

@@ -882,7 +882,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		seedOnlyCluster:  clientPolicy.SeedOnlyCluster,
 		failoverHostname: node.failoverHostname,
 	}
-	if err := nv.validateAliasWithin(clstr, host, nil, moveTimeout(clientPolicy), true); err != nil {
+	if err := nv.validateMoveAddress(clstr, host, moveTimeout(clientPolicy)); err != nil {
 		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.failoverHostname, err)
 		return
 	}
@@ -918,14 +918,14 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 func nextMoveAddress(addresses []string, last, current string) string {
 	start := 0
 	for i, address := range addresses {
-		if sameIPLiteral(address, last) {
+		if sameHostName(address, last) {
 			start = i + 1
 			break
 		}
 	}
 	for i := range addresses {
 		address := addresses[(start+i)%len(addresses)]
-		if !sameIPLiteral(address, current) {
+		if !sameHostName(address, current) {
 			return address
 		}
 	}
@@ -940,15 +940,6 @@ func moveTimeout(policy *ClientPolicy) time.Duration {
 		timeout = half
 	}
 	return timeout
-}
-
-func sameIPLiteral(left, right string) bool {
-	if left == right {
-		return true
-	}
-	leftIP := net.ParseIP(left)
-	rightIP := net.ParseIP(right)
-	return leftIP != nil && rightIP != nil && leftIP.Equal(rightIP)
 }
 
 func (clstr *Cluster) peerExists(peers *peers, peer *peer) bool {
