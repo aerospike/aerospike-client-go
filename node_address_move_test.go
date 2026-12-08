@@ -821,6 +821,28 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(nodeOnAddress(opened, nodeA, lan)).To(gm.BeFalse())
 		})
 
+		gg.It("does not move a node seeded through a load balancer that advertises a hostname", func() {
+			lan := nonLoopbackIPv4()
+			if lan == nil {
+				gg.Skip("no non-loopback IPv4 address to bind")
+			}
+			balancer := registerHostname("balancer", lan)
+			port := freePortOn(first, lan)
+			startServer(lan, port, nodeA).advertiseService(net.JoinHostPort("localhost", strconv.Itoa(port)))
+			live := startServer(first, port, nodeA)
+
+			opened := connectWith(balancer, port, 500*time.Millisecond, time.Hour)
+			old := nodeNamed(opened, nodeA)
+			gm.Expect(old.host.Name).To(gm.Equal("localhost"))
+			gm.Expect(old.failoverHostname).To(gm.BeEmpty())
+
+			lookups := lookupCount("localhost")
+			live.close()
+
+			failTends(opened, old, 1, moveFailedTends+1)
+			gm.Expect(lookupCount("localhost")).To(gm.Equal(lookups))
+		})
+
 		gg.It("looks up the hostname on the tend goroutine", func() {
 			const delay = 300 * time.Millisecond
 			hostname := registerHostname("slow", first, second)

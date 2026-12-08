@@ -461,11 +461,7 @@ func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, tim
 					alias = h
 					ndv.aliases = hostAddress
 					// The seed hostname names the load balancer, not this node.
-					if net.ParseIP(h.Name) == nil {
-						ndv.failoverHostname = h.Name
-					} else {
-						ndv.failoverHostname = ""
-					}
+					ndv.failoverHostname = ""
 					aliasFound = true
 
 					// found one, no need to try the rest
