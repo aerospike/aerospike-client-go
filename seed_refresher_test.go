@@ -330,6 +330,18 @@ func exerciseFirstHandoff(staticSeeds []*Host, late bool) error {
 	return exerciseOnTimeHandoff(staticSeeds)
 }
 
+// panicOnFirstPublish returns a publish that panics with message on its
+// first call and records every later list.
+func panicOnFirstPublish(recorder *publishRecorder, message string) func([]*Host) {
+	var calls atomic.Int64
+	return func(seeds []*Host) {
+		if calls.Add(1) == 1 {
+			panic(message)
+		}
+		recorder.publish(seeds)
+	}
+}
+
 // publishRecorder collects every published seed list.
 type publishRecorder struct {
 	lock      sync.Mutex
@@ -923,6 +935,28 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Expect(recorder.count()).To(gm.BeZero())
 		})
 
+		gg.It("keeps the tend running when a publish panics and publishes the next refresh", func() {
+			logs := captureWarnLogs()
+			provider := periodicDeadlineProvider(
+				[]*Host{NewHost("found-1.internal", 3000)},
+				[]*Host{NewHost("late-1.internal", 3000)},
+				[]*Host{NewHost("late-2.internal", 3000)},
+			)
+			refresher, recorder := newTendRefresher(provider, SeedMergePolicyReplace)
+			refresher.publish = panicOnFirstPublish(recorder, "tend publish failure")
+
+			_, err := refresher.start()
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+
+			gm.Expect(func() { refresher.tendTick(10) }).ToNot(gm.Panic())
+			gm.Expect(logs.linesNaming("tend publish failure")).To(gm.HaveLen(1))
+			gm.Expect(recorder.count()).To(gm.BeZero())
+
+			refresher.tendTick(20)
+			gm.Expect(provider.calls.Load()).To(gm.Equal(int64(3)))
+			gm.Expect(hostAddresses(recorder.last())).To(gm.Equal([]string{"late-2.internal:3000"}))
+		})
+
 		gg.DescribeTable("a trip keeps the last published seeds for every merge policy",
 			func(policy SeedMergePolicy, initSeeds, laterSeeds []string) {
 				found1 := NewHost("found-1.internal", 3000)
@@ -1378,6 +1412,32 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 			gm.Eventually(func() []string {
 				return hostAddresses(recorder.last())
 			}, "2s", "10ms").Should(gm.ContainElement("found-3.internal:3000"))
+		})
+
+		gg.It("keeps refreshing after a publish panics, with no extra provider call", func() {
+			logs := captureWarnLogs()
+			provider := &scriptedSeedProvider{results: [][]*Host{
+				{NewHost("found-1.internal", 3000)},
+				{NewHost("late-1.internal", 3000)},
+				{NewHost("late-2.internal", 3000)},
+			}, periodic: true}
+			refresher, recorder := newThreadRefresher(provider)
+			refresher.publish = panicOnFirstPublish(recorder, "thread publish failure")
+			defer refresher.close()
+
+			_, serr := refresher.start()
+			gm.Expect(serr).ToNot(gm.HaveOccurred())
+
+			triggerRefresh(refresher)
+			gm.Eventually(func() []string { return logs.linesNaming("thread publish failure") }, "2s", "10ms").Should(gm.HaveLen(1))
+			gm.Consistently(provider.calls.Load, "200ms", "20ms").Should(gm.Equal(int64(2)))
+			gm.Expect(recorder.count()).To(gm.BeZero())
+
+			triggerRefresh(refresher)
+			gm.Eventually(func() []string { return hostAddresses(recorder.last()) }, "2s", "10ms").Should(gm.Equal([]string{
+				"seed-1.internal:3000", "seed-2.internal:3000", "late-2.internal:3000",
+			}))
+			gm.Expect(provider.calls.Load()).To(gm.Equal(int64(3)))
 		})
 
 		gg.It("keeps the current seeds when a later periodic refresh blocks on I/O then fails, and continues after", func() {

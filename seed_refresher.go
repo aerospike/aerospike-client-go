@@ -80,7 +80,7 @@ type seedRefresher struct {
 
 	// firstDoneCh is closed when the first lookup is stored. start waits on
 	// it; the refresh goroutine never sends, so it cannot block. firstOnce
-	// is the first hand-off only (panic-restart must not run it again).
+	// is the first hand-off only.
 	firstMu        sync.Mutex
 	firstAbandoned bool
 	firstResult    firstRefreshResult
@@ -263,9 +263,8 @@ func (refresher *seedRefresher) refreshLoop() {
 
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			logger.Logger.Error("Seed refresh goroutine crashed and restarts: %v\n%s", recovered, debug.Stack())
-			refresher.loopWg.Add(1)
-			go refresher.refreshLoop()
+			logger.Logger.Error("Seed refresh goroutine crashed; seed refresh stops and the last published seeds stay in use: %v\n%s", recovered, debug.Stack())
+			closeSeedProvider(refresher.provider)
 		}
 	}()
 
@@ -298,7 +297,7 @@ func (refresher *seedRefresher) refreshLoop() {
 			if err != nil {
 				logger.Logger.Warn("Seed refresh by provider %s failed; keeping the current seeds: %s", refresher.providerName, err.Error())
 			} else {
-				refresher.publish(refresher.merge(discovered, iteration == 0))
+				refresher.publishSeeds(refresher.merge(discovered, iteration == 0))
 			}
 		}
 
@@ -310,6 +309,17 @@ func (refresher *seedRefresher) refreshLoop() {
 		case <-time.After(refresher.refreshInterval):
 		}
 	}
+}
+
+// publishSeeds stores a new seed list on the cluster. A panic is logged and
+// the current seeds stay in use.
+func (refresher *seedRefresher) publishSeeds(seeds []*Host) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.Logger.Warn("Seed candidate publish for provider %s failed; keeping the current seeds: %v", refresher.providerName, recovered)
+		}
+	}()
+	refresher.publish(seeds)
 }
 
 // handOffFirst gives the first result to start. It returns true when start
@@ -357,7 +367,7 @@ func (refresher *seedRefresher) tendTick(tendCount int) {
 	if err != nil {
 		logger.Logger.Warn("Seed refresh by provider %s failed; keeping the current seeds: %s", refresher.providerName, err.Error())
 	} else {
-		refresher.publish(refresher.merge(discovered, false))
+		refresher.publishSeeds(refresher.merge(discovered, false))
 	}
 
 	if elapsed <= refresher.tendDeadline {
