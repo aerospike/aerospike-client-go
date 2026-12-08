@@ -157,6 +157,62 @@ var _ = gg.Describe("Aerospike", func() {
 				}
 				gm.Expect(cnt).To(gm.Equal(4))
 			})
+
+			gg.It("must apply the BatchDeletePolicy filter when BatchPolicy has none", func() {
+				set := randString(10)
+
+				var keys []*as.Key
+				for i := 0; i < 3; i++ {
+					key, _ := as.NewKey(ns, set, i)
+					keys = append(keys, key)
+					err := client.PutBins(nil, key, as.NewBin("count", i))
+					gm.Expect(err).ToNot(gm.HaveOccurred())
+				}
+
+				bdp := as.NewBatchDeletePolicy()
+				bdp.FilterExpression = as.ExpEq(
+					as.ExpIntBin("count"),
+					as.ExpIntVal(0))
+
+				records, err := client.BatchDelete(as.NewBatchPolicy(), bdp, keys)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(len(records)).To(gm.Equal(3))
+				gm.Expect(records[0].ResultCode).To(gm.Equal(types.OK))
+				gm.Expect(records[0].Err).ToNot(gm.HaveOccurred())
+
+				exists, err := client.Exists(nil, keys[0])
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(exists).To(gm.BeFalse())
+
+				for i := 1; i < 3; i++ {
+					gm.Expect(records[i].ResultCode).To(gm.Equal(types.FILTERED_OUT))
+					rec, err := client.Get(nil, keys[i])
+					gm.Expect(err).ToNot(gm.HaveOccurred())
+					gm.Expect(rec.Bins["count"]).To(gm.Equal(i))
+				}
+			})
+
+			gg.It("must return FILTERED_OUT when the BatchDeletePolicy filter does not match", func() {
+				set := randString(10)
+
+				key, _ := as.NewKey(ns, set, 1)
+				err := client.PutBins(nil, key, as.NewBin("count", 1))
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+
+				bdp := as.NewBatchDeletePolicy()
+				bdp.FilterExpression = as.ExpEq(
+					as.ExpIntBin("count"),
+					as.ExpIntVal(0))
+
+				records, err := client.BatchDelete(as.NewBatchPolicy(), bdp, []*as.Key{key})
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(len(records)).To(gm.Equal(1))
+				gm.Expect(records[0].ResultCode).To(gm.Equal(types.FILTERED_OUT))
+
+				exists, err := client.Exists(nil, key)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(exists).To(gm.BeTrue())
+			})
 		})
 
 		gg.Context("BatchOperate operations", func() {
