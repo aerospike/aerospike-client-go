@@ -801,6 +801,101 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 		})
 	})
 
+	gg.Describe("discovery durations", func() {
+
+		type durationField struct {
+			name    string
+			set     func(*ClientPolicy, time.Duration)
+			get     func(*seedRefresher) time.Duration
+			value   time.Duration
+			message string
+			def     time.Duration
+		}
+
+		fields := []durationField{
+			{"DiscoveryRefreshInterval",
+				func(policy *ClientPolicy, d time.Duration) { policy.DiscoveryRefreshInterval = d },
+				func(refresher *seedRefresher) time.Duration { return refresher.refreshInterval },
+				-time.Second, "Invalid discovery refresh interval -1s", 30 * time.Second},
+			{"DiscoveryRefreshTimeout",
+				func(policy *ClientPolicy, d time.Duration) { policy.DiscoveryRefreshTimeout = d },
+				func(refresher *seedRefresher) time.Duration { return refresher.refreshTimeout },
+				-2 * time.Second, "Invalid discovery refresh timeout -2s", 10 * time.Second},
+			{"DiscoveryTendRefreshDeadline",
+				func(policy *ClientPolicy, d time.Duration) { policy.DiscoveryTendRefreshDeadline = d },
+				func(refresher *seedRefresher) time.Duration { return refresher.tendDeadline },
+				-time.Millisecond, "Invalid discovery tend refresh deadline -1ms", 100 * time.Millisecond},
+		}
+
+		policies := []struct {
+			name  string
+			build func() *ClientPolicy
+		}{
+			{"the default static provider", NewClientPolicy},
+			{"a periodic provider in thread mode", func() *ClientPolicy {
+				policy := NewClientPolicy()
+				policy.SeedProvider = &scriptedSeedProvider{results: [][]*Host{{}}, periodic: true, deadline: true}
+				return policy
+			}},
+			{"a periodic provider in tend mode", func() *ClientPolicy {
+				policy := NewClientPolicy()
+				policy.SeedProvider = &scriptedSeedProvider{results: [][]*Host{{}}, periodic: true, deadline: true}
+				policy.DiscoveryExecutionMode = DiscoveryExecutionTend
+				return policy
+			}},
+			{"a provider without deadline support in tend mode", func() *ClientPolicy {
+				policy := NewClientPolicy()
+				policy.SeedProvider = &scriptedSeedProvider{results: [][]*Host{{}}, periodic: true, deadline: false}
+				policy.DiscoveryExecutionMode = DiscoveryExecutionTend
+				return policy
+			}},
+		}
+
+		for _, field := range fields {
+			field := field
+			for _, build := range policies {
+				build := build
+				gg.It("rejects a negative "+field.name+" with "+build.name, func() {
+					policy := build.build()
+					field.set(policy, field.value)
+
+					_, err := newSeedRefresher(policy, staticSeeds, func([]*Host) {})
+
+					gm.Expect(err).To(gm.HaveOccurred())
+					gm.Expect(err.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+					gm.Expect(err.Error()).To(gm.ContainSubstring(field.message))
+				})
+			}
+
+			gg.It("uses the default for a zero "+field.name, func() {
+				for _, build := range policies[:3] {
+					policy := build.build()
+					field.set(policy, 0)
+
+					refresher, err := newSeedRefresher(policy, staticSeeds, func([]*Host) {})
+
+					gm.Expect(err).ToNot(gm.HaveOccurred(), build.name)
+					gm.Expect(field.get(refresher)).To(gm.Equal(field.def), build.name)
+				}
+			})
+		}
+
+		gg.It("fails client creation with the default static provider on a negative duration", func() {
+			for _, field := range fields {
+				policy := NewClientPolicy()
+				policy.Timeout = 50 * time.Millisecond
+				field.set(policy, field.value)
+
+				client, err := NewClientWithPolicyAndHost(policy, NewHost("127.0.0.1", 1))
+
+				gm.Expect(client).To(gm.BeNil(), field.name)
+				gm.Expect(err).To(gm.HaveOccurred(), field.name)
+				gm.Expect(err.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue(), field.name)
+				gm.Expect(err.Error()).To(gm.ContainSubstring(field.message), field.name)
+			}
+		})
+	})
+
 	gg.Describe("tend execution mode", func() {
 
 		gg.It("rejects a provider without deadline support at construction", func() {

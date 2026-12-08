@@ -98,10 +98,13 @@ is called once, at client creation, in either mode.
 | `DiscoveryExecutionThread` (`thread`, default) | One goroutine per client makes every refresh, the first one included, every `DiscoveryRefreshInterval`. The tend goroutine never calls the provider. | `DiscoveryRefreshTimeout` (default 10s), measured, not enforced. |
 | `DiscoveryExecutionTend` (`tend`) | No goroutine is started. The first refresh runs during client creation, later ones on the tend goroutine every `DiscoveryRefreshInterval / TendInterval` tends. | `DiscoveryTendRefreshDeadline` (default 100ms), measured, not enforced. `SupportsDeadline` must return true. |
 
-Client creation fails when a periodic provider has:
+Client creation fails with `PARAMETER_ERROR` in these cases. A negative duration is
+rejected with any provider; the other cases apply to a periodic provider. A zero duration
+means the default.
 
 | Case | Error |
 | --- | --- |
+| `DiscoveryRefreshInterval`, `DiscoveryRefreshTimeout` or `DiscoveryTendRefreshDeadline` negative, whatever the provider and mode | `Invalid discovery refresh timeout -2s. Must be greater than zero, or zero for the default` |
 | `DiscoveryRefreshInterval` less than `TendInterval` | `Discovery refresh interval 500ms must be greater or equal to the tend interval 1s` |
 | `tend` mode and `SupportsDeadline` false | `Seed candidate provider aws-tags does not support a deadline and cannot run in tend execution mode. Use thread execution mode` |
 | `tend` mode and `DiscoveryTendRefreshDeadline` above half of `TendInterval` | `Invalid discovery tend refresh deadline 600ms. Must be greater than zero and at most half the tend interval 1s` |

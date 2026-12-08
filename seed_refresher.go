@@ -99,6 +99,10 @@ type firstRefreshResult struct {
 // that is not yet started. staticSeeds are the constructor hosts after TLS
 // name defaulting; publish stores a new seed list on the cluster.
 func newSeedRefresher(policy *ClientPolicy, staticSeeds []*Host, publish func([]*Host)) (*seedRefresher, Error) {
+	if err := validateDiscoveryDurations(policy); err != nil {
+		return nil, err
+	}
+
 	provider := policy.SeedProvider
 	if provider == nil {
 		provider = NewStaticSeedCandidateProvider(staticSeeds...)
@@ -150,6 +154,25 @@ func newSeedRefresher(policy *ClientPolicy, staticSeeds []*Host, publish func([]
 	refresher.refreshCadence = cadence
 
 	return refresher, nil
+}
+
+// validateDiscoveryDurations rejects negative durations whatever the
+// provider and execution mode. Zero means the default.
+func validateDiscoveryDurations(policy *ClientPolicy) Error {
+	durations := []struct {
+		name  string
+		value time.Duration
+	}{
+		{"discovery refresh interval", policy.DiscoveryRefreshInterval},
+		{"discovery refresh timeout", policy.DiscoveryRefreshTimeout},
+		{"discovery tend refresh deadline", policy.DiscoveryTendRefreshDeadline},
+	}
+	for _, duration := range durations {
+		if duration.value < 0 {
+			return newError(types.PARAMETER_ERROR, fmt.Sprintf("Invalid %s %s. Must be greater than zero, or zero for the default", duration.name, duration.value))
+		}
+	}
+	return nil
 }
 
 func (refresher *seedRefresher) validate(policy *ClientPolicy) Error {

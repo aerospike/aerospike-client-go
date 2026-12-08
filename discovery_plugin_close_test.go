@@ -111,6 +111,15 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 		gg.Entry("when the discovery settings are rejected", func(policy *ClientPolicy) {
 			policy.DiscoveryExecutionMode = DiscoveryExecutionTend
 		}, true),
+		gg.Entry("when the discovery refresh interval is negative", func(policy *ClientPolicy) {
+			policy.DiscoveryRefreshInterval = -time.Second
+		}, true),
+		gg.Entry("when the discovery refresh timeout is negative", func(policy *ClientPolicy) {
+			policy.DiscoveryRefreshTimeout = -time.Second
+		}, true),
+		gg.Entry("when the discovery tend refresh deadline is negative", func(policy *ClientPolicy) {
+			policy.DiscoveryTendRefreshDeadline = -time.Millisecond
+		}, true),
 		gg.Entry("when external authentication has no TLS", func(policy *ClientPolicy) {
 			policy.User = "user"
 			policy.Password = "password"

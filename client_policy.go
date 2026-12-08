@@ -175,18 +175,20 @@ type ClientPolicy struct {
 	DiscoveryExecutionMode DiscoveryExecutionMode //= DiscoveryExecutionThread
 
 	// DiscoveryRefreshInterval is the time between periodic seed refreshes.
-	// For a periodic provider it must be at least TendInterval.
+	// For a periodic provider it must be at least TendInterval. Zero means
+	// the default; a negative value is rejected.
 	DiscoveryRefreshInterval time.Duration //= 30 seconds
 
 	// DiscoveryRefreshTimeout is the wait for the first seed refresh at
 	// client creation in thread execution mode, and the measured limit of
 	// every later thread-mode refresh. The call is not cancelled. DNS and
-	// AWS provider timeouts must not exceed it.
+	// AWS provider timeouts must not exceed it. Zero means the default; a
+	// negative value is rejected.
 	DiscoveryRefreshTimeout time.Duration //= 10 seconds
 
 	// DiscoveryTendRefreshDeadline is the run time a refresh must stay
-	// within in tend execution mode. Must be greater than zero and at most
-	// half of TendInterval.
+	// within in tend execution mode. Must be at most half of TendInterval.
+	// Zero means the default; a negative value is rejected.
 	DiscoveryTendRefreshDeadline time.Duration //= 100 milliseconds
 
 	// Factories registered with RegisterSeedCandidateProvider and
