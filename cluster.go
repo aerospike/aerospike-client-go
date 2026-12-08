@@ -868,7 +868,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	if !peers.containsNodeToRemove(node) {
 		peers.addNodesToRemove(node)
 	}
-	logger.Logger.Info("Move node %s %s from %s to %s", node.name, node.failoverHostname, node.host, replacement.host)
+	logger.Logger.Info("Move node %s %s from %s to %s", node.name, node.failoverHostname, node.dialHost(), replacement.dialHost())
 }
 
 // nextMoveAddress returns the address after last in addresses, wrapping and
