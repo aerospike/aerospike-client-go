@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"maps"
 	"net"
+	"net/netip"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -91,6 +92,10 @@ type Cluster struct {
 	// initViewDone is set when NewCluster returns.
 	// Changes seen before then are cleared without calling the observer.
 	initViewDone iatomic.Bool
+
+	// validAddresses is the IP address each peer hostname last joined a node on.
+	// Only accessed within cluster tend goroutine.
+	validAddresses map[hostAndPort]netip.Addr
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
 	totalTimeoutExceededCount iatomic.Int // number of times the commands on this cluster were exceeded the specified total timeout
@@ -657,6 +662,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 
 		node := clstr.createNode(nv)
 		peers.addNode(nv.name, node)
+		clstr.rememberValidAddress(nv)
 
 		// Preventing duplicate entries.
 		if candidate.replaceNode != nil && !peers.containsNodeToRemove(candidate.replaceNode) {
@@ -665,6 +671,40 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 		added = append(added, node)
 	}
 	return added
+}
+
+// rememberValidAddress records the IP address nv joined a node on for the
+// hostname it was validated from, so that address is tried first next time.
+func (clstr *Cluster) rememberValidAddress(nv *nodeValidator) {
+	if nv.failoverHostname == "" || nv.connectHost == nil {
+		return
+	}
+	address, err := netip.ParseAddr(nv.connectHost.Name)
+	if err != nil {
+		return
+	}
+	if clstr.validAddresses == nil {
+		clstr.validAddresses = make(map[hostAndPort]netip.Addr)
+	}
+	clstr.validAddresses[socketKey(NewHost(nv.failoverHostname, nv.connectHost.Port))] = socketIP(address)
+}
+
+// lastValidAddressFirst moves the address host last joined a node on to the
+// front of aliases, keeping the resolver order of the rest.
+func (clstr *Cluster) lastValidAddressFirst(aliases []*Host, host *Host) []*Host {
+	last, exists := clstr.validAddresses[socketKey(host)]
+	if !exists {
+		return aliases
+	}
+	for i, alias := range aliases {
+		if address, err := netip.ParseAddr(alias.Name); err == nil && socketIP(address) == last {
+			ordered := make([]*Host, 0, len(aliases))
+			ordered = append(ordered, alias)
+			ordered = append(ordered, aliases[:i]...)
+			return append(ordered, aliases[i+1:]...)
+		}
+	}
+	return aliases
 }
 
 // otherPeer returns a peer in list other than self, or nil.
@@ -862,6 +902,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	replacement.advertisedHosts = node.advertisedHosts
 	replacement.advertisedDefaultPort = node.advertisedDefaultPort
 	peers.addNode(node.name, replacement)
+	clstr.rememberValidAddress(&nv)
 	partMap.InitDoVal(clstr.getPartitions().clone, func(partitions partitionMap) {
 		replacement.refreshPartitions(peers, partitions, true)
 	})

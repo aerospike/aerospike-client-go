@@ -1129,6 +1129,114 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(replacement.host.Port).To(gm.Equal(replaced.port()))
 		})
 	})
+
+	gg.Context("last valid address of a peer hostname", func() {
+		var (
+			seedPort int
+			peerPort int
+			seed     *stubNodeServer
+			hostB    string
+		)
+
+		// joinBOnSecond opens a client whose seed advertises node B by
+		// hostname while B answers only on the second address, so the tend
+		// adds B there.
+		joinBOnSecond := func() (*Client, *stubNodeServer) {
+			seedPort = freePortOn(first)
+			peerPort = freePortOn(first, second)
+			seed = startServer(first, seedPort, nodeA)
+			hostB = registerHostname("rejoin", first, second)
+			seed.setPeers("1,3000,[[" + nodeB + ",,[" + hostB + ":" + strconv.Itoa(peerPort) + "]]]")
+			bOnSecond := startServer(second, peerPort, nodeB)
+
+			opened := connectWith(first.String(), seedPort, 2*time.Second, time.Hour)
+			gm.Eventually(func() bool { return nodeOnAddress(opened, nodeB, second) }, 5*time.Second, 5*time.Millisecond).Should(gm.BeTrue())
+			return opened, bOnSecond
+		}
+
+		// validateB validates node B's hostname as the tend does for a new peer.
+		validateB := func(opened *Client, ps *peers) *peer {
+			candidate := &peer{nodeName: nodeB, hosts: []*Host{NewHost(hostB, peerPort)}}
+			opened.cluster.validatePeer(ps, candidate)
+			return candidate
+		}
+
+		gg.It("validates a peer on the address it last joined on before the first address the resolver returns", func() {
+			opened, _ := joinBOnSecond()
+			bOnFirst := startServer(first, peerPort, nodeB)
+
+			candidate := validateB(opened, newPeers(4, 4))
+
+			gm.Expect(candidate.validated).ToNot(gm.BeNil())
+			gm.Expect(candidate.validated.connectHost.Name).To(gm.Equal(second.String()), "the resolver lists the first address first")
+			accepts, _ := bOnFirst.acceptStats()
+			gm.Expect(accepts).To(gm.Equal(0), "the resolver's first address was not dialed")
+		})
+
+		gg.It("falls back to another address when the last valid one no longer answers and tries the new one first next time", func() {
+			opened, bOnSecond := joinBOnSecond()
+			bOnSecond.close()
+			startServer(first, peerPort, nodeB)
+
+			ps := newPeers(4, 4)
+			candidate := validateB(opened, ps)
+			gm.Expect(candidate.validated).ToNot(gm.BeNil(), "falls back past the last valid address that no longer answers")
+			gm.Expect(candidate.validated.connectHost.Name).To(gm.Equal(first.String()))
+			added := opened.cluster.addValidatedPeers(ps, []*peer{candidate})
+			gm.Expect(added).To(gm.HaveLen(1))
+			defer added[0].Close()
+
+			bBackOnSecond := startServer(second, peerPort, nodeB)
+			setAddresses(hostB, second, first)
+			rejoined := validateB(opened, newPeers(4, 4))
+
+			gm.Expect(rejoined.validated).ToNot(gm.BeNil())
+			gm.Expect(rejoined.validated.connectHost.Name).To(gm.Equal(first.String()), "the address B rejoined on is now the last valid one")
+			accepts, _ := bBackOnSecond.acceptStats()
+			gm.Expect(accepts).To(gm.Equal(0), "the resolver's first address was not dialed")
+		})
+
+		gg.It("puts the address a node moved to first for its hostname", func() {
+			hostname := registerHostname("moved", first, second)
+			port := freePortOn(first, second)
+			live := startServer(first, port, nodeA)
+			opened := connectSeedOnly(hostname, port)
+
+			startServer(second, port, nodeA)
+			live.close()
+			gm.Eventually(func() bool { return nodeOnAddress(opened, nodeA, second) }, 10*time.Second, 5*time.Millisecond).Should(gm.BeTrue())
+
+			ordered := opened.cluster.lastValidAddressFirst([]*Host{NewHost(first.String(), port), NewHost(second.String(), port)}, NewHost(hostname, port))
+			gm.Expect(ordered[0].Name).To(gm.Equal(second.String()))
+			gm.Expect(ordered[1].Name).To(gm.Equal(first.String()))
+		})
+	})
+
+	gg.DescribeTable("orders a peer hostname's addresses with the last valid one first",
+		func(last string, resolved []string, expected []string) {
+			cluster := &Cluster{}
+			hostname := NewHost("peer.example", 3000)
+			if last != "" {
+				cluster.rememberValidAddress(&nodeValidator{failoverHostname: hostname.Name, connectHost: NewHost(last, 3000)})
+			}
+			aliases := make([]*Host, len(resolved))
+			for i, address := range resolved {
+				aliases[i] = NewHost(address, 3000)
+			}
+
+			ordered := cluster.lastValidAddressFirst(aliases, hostname)
+
+			names := make([]string, len(ordered))
+			for i, alias := range ordered {
+				names[i] = alias.Name
+			}
+			gm.Expect(names).To(gm.Equal(expected))
+		},
+		gg.Entry("in resolver order when none is remembered", "", []string{"10.0.0.1", "10.0.0.2"}, []string{"10.0.0.1", "10.0.0.2"}),
+		gg.Entry("with the remembered one first and the rest in resolver order", "10.0.0.3", []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}, []string{"10.0.0.3", "10.0.0.1", "10.0.0.2", "10.0.0.4"}),
+		gg.Entry("in resolver order when the remembered one no longer resolves", "10.0.0.9", []string{"10.0.0.1", "10.0.0.2"}, []string{"10.0.0.1", "10.0.0.2"}),
+		gg.Entry("matching an IPv6 address written another way", "2001:db8::0:1", []string{"2001:db8::2", "2001:db8::1"}, []string{"2001:db8::1", "2001:db8::2"}),
+	)
 })
 
 // thirdAddress returns a local address other than first and second that can

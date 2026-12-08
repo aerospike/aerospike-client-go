@@ -137,7 +137,7 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 	policy := cluster.clientPolicy.Load()
 	deadline := time.Now().Add(policy.TendInterval)
 	attempt := staggeredConnect{
-		unanswered: ndv.aliases,
+		unanswered: cluster.lastValidAddressFirst(ndv.aliases, host),
 		delay:      peerStaggerDelay(policy, len(ndv.aliases)),
 		deadline:   deadline,
 	}
