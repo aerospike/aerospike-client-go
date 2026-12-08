@@ -16,8 +16,15 @@ package aerospike
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
+	"io"
+	"math/big"
 	"net"
 	"sync/atomic"
 	"time"
@@ -321,7 +328,7 @@ var _ = gg.Describe("FIPS 140-3 auth (CLIENT-5947)", func() {
 			gg.Entry("INTERNAL", AuthModeInternal, "admin", "admin",
 				adminMessage{command: _LOGIN, count: 2, fields: []adminField{{_USER, "admin"}, {_CREDENTIAL, mustHashLazy("admin")}}}),
 			gg.Entry("EXTERNAL", AuthModeExternal, "ldapuser", "secret",
-				adminMessage{command: _LOGIN, count: 3, fields: []adminField{{_USER, "ldapuser"}, {_CREDENTIAL, mustHashLazy("secret")}, {_CLEAR_PASSWORD, "secret"}}}),
+				adminMessage{command: _LOGIN, count: 2, fields: []adminField{{_USER, "ldapuser"}, {_CLEAR_PASSWORD, "secret"}}}),
 			gg.Entry("PKI", AuthModePKI, "", "", adminMessage{command: _LOGIN}),
 		)
 
@@ -342,8 +349,142 @@ var _ = gg.Describe("FIPS 140-3 auth (CLIENT-5947)", func() {
 				fields:  []adminField{{_USER, "admin"}, {_CREDENTIAL, mustHash("admin")}},
 			}))
 		})
+
+		gg.Context("on EXTERNAL and PKI logins", func() {
+			var bcryptCalls *atomic.Int32
+
+			gg.BeforeEach(func() {
+				bcryptCalls = countBcrypt()
+			})
+
+			gg.DescribeTable("sends no credential and does not hash at client creation",
+				func(mode AuthMode, user, password string, want adminMessage) {
+					ln, logins := listenTLSLogins()
+					defer ln.Close()
+
+					policy := NewClientPolicy()
+					policy.AuthMode = mode
+					policy.User = user
+					policy.Password = password
+					policy.TlsConfig = &tls.Config{InsecureSkipVerify: true}
+					policy.Timeout = time.Second
+
+					clnt, aerr := NewClientWithPolicyAndHost(policy, NewHost("127.0.0.1", ln.Addr().(*net.TCPAddr).Port))
+					if clnt != nil {
+						clnt.Close()
+					}
+					gm.Expect(aerr).To(gm.HaveOccurred())
+
+					var msg []byte
+					gm.Eventually(logins).Should(gm.Receive(&msg))
+					gm.Expect(parseAdminMessage(msg)).To(gm.Equal(want))
+					gm.Expect(bcryptCalls.Load()).To(gm.BeZero())
+				},
+				gg.Entry("PKI", AuthModePKI, "", "", adminMessage{command: _LOGIN}),
+				gg.Entry("EXTERNAL", AuthModeExternal, "ldapuser", "secret",
+					adminMessage{command: _LOGIN, count: 2, fields: []adminField{{_USER, "ldapuser"}, {_CLEAR_PASSWORD, "secret"}}}),
+			)
+
+			gg.DescribeTable("does not hash on an explicit connection login",
+				func(mode AuthMode, user, password string, want adminMessage) {
+					ctn, sc := newScriptedConnection()
+					sc.queueAdminReply(types.OK, []byte("tok"))
+					policy := NewClientPolicy()
+					policy.AuthMode = mode
+					policy.User = user
+					policy.Password = password
+
+					gm.Expect(ctn.Login(policy)).To(gm.Succeed())
+					gm.Expect(sc.writes).To(gm.HaveLen(1))
+					gm.Expect(parseAdminMessage(sc.writes[0])).To(gm.Equal(want))
+					gm.Expect(bcryptCalls.Load()).To(gm.BeZero())
+				},
+				gg.Entry("PKI", AuthModePKI, "", "", adminMessage{command: _LOGIN}),
+				gg.Entry("EXTERNAL", AuthModeExternal, "ldapuser", "secret",
+					adminMessage{command: _LOGIN, count: 2, fields: []adminField{{_USER, "ldapuser"}, {_CLEAR_PASSWORD, "secret"}}}),
+			)
+
+			gg.DescribeTable("logs in again without a credential or hashing after the session token expires",
+				func(mode AuthMode, user, password string, rejected types.ResultCode, want adminMessage) {
+					ctn, sc := newScriptedConnection()
+					sc.queueAdminReply(rejected, nil)
+					sc.queueAdminReply(types.OK, []byte("fresh"))
+					policy := NewClientPolicy()
+					policy.AuthMode = mode
+					policy.User = user
+					policy.Password = password
+					si := &sessionInfo{token: []byte("stale"), expiration: time.Now().Add(time.Hour)}
+
+					// the credential a cluster with this policy stores
+					credential, err := loginCredential(policy)
+					gm.Expect(err).ToNot(gm.HaveOccurred())
+
+					gm.Expect(ctn.login(policy, credential, si)).To(gm.Succeed())
+					gm.Expect(sc.writes).To(gm.HaveLen(2))
+					gm.Expect(parseAdminMessage(sc.writes[0]).command).To(gm.Equal(_AUTHENTICATE))
+					gm.Expect(parseAdminMessage(sc.writes[1])).To(gm.Equal(want))
+					gm.Expect(bcryptCalls.Load()).To(gm.BeZero())
+				},
+				gg.Entry("PKI, INVALID_CREDENTIAL", AuthModePKI, "", "", types.INVALID_CREDENTIAL,
+					adminMessage{command: _LOGIN}),
+				gg.Entry("PKI, EXPIRED_SESSION", AuthModePKI, "", "", types.EXPIRED_SESSION,
+					adminMessage{command: _LOGIN}),
+				gg.Entry("EXTERNAL, INVALID_CREDENTIAL", AuthModeExternal, "ldapuser", "secret", types.INVALID_CREDENTIAL,
+					adminMessage{command: _LOGIN, count: 2, fields: []adminField{{_USER, "ldapuser"}, {_CLEAR_PASSWORD, "secret"}}}),
+				gg.Entry("EXTERNAL, EXPIRED_SESSION", AuthModeExternal, "ldapuser", "secret", types.EXPIRED_SESSION,
+					adminMessage{command: _LOGIN, count: 2, fields: []adminField{{_USER, "ldapuser"}, {_CLEAR_PASSWORD, "secret"}}}),
+			)
+		})
 	})
 })
+
+// listenTLSLogins accepts TLS connections with a self-signed certificate and sends
+// the first message of each on the returned channel, then closes the connection.
+func listenTLSLogins() (net.Listener, <-chan []byte) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "127.0.0.1"},
+		IPAddresses:  []net.IP{net.IPv4(127, 0, 0, 1)},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}},
+	})
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+
+	logins := make(chan []byte, 64)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				hdr := make([]byte, 8)
+				if _, err := io.ReadFull(c, hdr); err != nil {
+					return
+				}
+				msg := make([]byte, 8+int(binary.BigEndian.Uint64(hdr)&0xFFFFFFFFFFFF))
+				copy(msg, hdr)
+				if _, err := io.ReadFull(c, msg[8:]); err != nil {
+					return
+				}
+				select {
+				case logins <- msg:
+				default:
+				}
+			}()
+		}
+	}()
+	return ln, logins
+}
 
 // mustHashLazy hashes at table construction, outside any spec, so it must not use gomega.
 func mustHashLazy(password string) string {

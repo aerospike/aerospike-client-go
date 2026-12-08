@@ -4,6 +4,7 @@
 
 - Fixes
   - [CLIENT-5947] In FIPS 140-3 mode (`crypto/fips140.Enabled()`), the client no longer runs bcrypt, which is not FIPS-approved. `AuthModeInternal` with credentials is refused at client creation, `AuthModeExternal` logins send only the clear password over TLS, and `AuthModePKI` logins send no credentials. `CreateUser` and `ChangePassword` return an error instead of hashing. `CreatePKIUser` now sends the server's fixed no-password marker instead of hashing it, in every mode. Behavior outside FIPS mode is unchanged.
+  - [CLIENT-5948] `AuthModeExternal` logins send only the user and the clear password in every mode, no longer the unused bcrypt credential, and neither `AuthModeExternal` nor `AuthModePKI` logins run bcrypt.
 
 - Improvements
   - [CLIENT-5947] The FIPS CI job now builds against the certified Go Cryptographic Module (`GOFIPS140=v1.0.0`) and runs a real PKI login against a TLS- and security-enabled Enterprise server.

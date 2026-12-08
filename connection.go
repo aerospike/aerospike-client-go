@@ -480,7 +480,7 @@ func (ctn *Connection) login(policy *ClientPolicy, hashedPassword []byte, sessio
 
 // Login will send authentication information to the server.
 // This function is provided for using the connection in conjunction with external libraries.
-// The password will be hashed every time, which is a slow operation.
+// For AuthModeInternal, the password will be hashed every time, which is a slow operation.
 func (ctn *Connection) Login(policy *ClientPolicy) Error {
 	if !policy.RequiresAuthentication() {
 		return nil

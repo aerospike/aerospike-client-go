@@ -32,13 +32,13 @@ const (
 	// configured on server.  If TLSConfig is defined, sends clear password on node login via TLS.
 	// Will return an error if TLSConfig is not defined.
 	//
-	// In FIPS 140-3 mode, the login sends only the user and the clear password; no bcrypt hash is computed or sent.
+	// In every mode, the login sends only the user and the clear password over TLS; no bcrypt hash is computed or sent.
 	AuthModeExternal
 
 	// AuthModePKI allows authentication and authorization based on a certificate. No user name or
 	// password needs to be configured. Requires TLS and a client certificate.
 	// Requires server version 5.7.0+
 	//
-	// The login sends no credentials. In FIPS 140-3 mode, no bcrypt hash is computed either.
+	// The login sends no credentials, and no bcrypt hash is computed.
 	AuthModePKI
 )
