@@ -15,6 +15,7 @@
 package aerospike
 
 import (
+	"net/netip"
 	"runtime"
 	"sync"
 	"time"
@@ -193,11 +194,51 @@ func (h *singleConnectionHeap) RefreshIdleTail(tendInterval time.Duration) bool 
 	return false
 }
 
+// dropRemoteIP removes the connections to ip, keeping the order of the rest,
+// and closes them outside the lock.
+func (h *singleConnectionHeap) dropRemoteIP(ip netip.Addr) int {
+	var dropped []*Connection
+
+	h.mutex.Lock()
+	if len(h.data) == 0 {
+		h.mutex.Unlock()
+		return 0
+	}
+
+	n := h.len()
+	w := h.tail
+	for i := 0; i < n; i++ {
+		r := (h.tail + 1 + uint32(i)) % h.size
+		conn := h.data[r]
+		h.data[r] = nil
+		if conn.remoteIP == ip {
+			dropped = append(dropped, conn)
+			continue
+		}
+		w = (w + 1) % h.size
+		h.data[w] = conn
+	}
+	h.head = w
+	h.full = len(dropped) == 0 && h.full
+	h.mutex.Unlock()
+
+	for _, conn := range dropped {
+		conn.Close()
+	}
+	return len(dropped)
+}
+
 // Len returns the number of connections in the heap
 func (h *singleConnectionHeap) Len() int {
-	cnt := 0
 	h.mutex.Lock()
+	cnt := h.len()
+	h.mutex.Unlock()
+	return cnt
+}
 
+// len must be called with the lock held.
+func (h *singleConnectionHeap) len() int {
+	cnt := 0
 	if !h.full {
 		if h.head >= h.tail {
 			cnt = int(h.head) - int(h.tail)
@@ -207,7 +248,6 @@ func (h *singleConnectionHeap) Len() int {
 	} else {
 		cnt = int(h.size)
 	}
-	h.mutex.Unlock()
 	return cnt
 }
 
@@ -320,6 +360,14 @@ func (h *connectionHeap) DropIdle(tendInterval time.Duration) {
 			}
 		}
 	}
+}
+
+// dropRemoteIP closes the idle connections to ip and returns their count.
+func (h *connectionHeap) dropRemoteIP(ip netip.Addr) (cnt int) {
+	for i := range h.heaps {
+		cnt += h.heaps[i].dropRemoteIP(ip)
+	}
+	return cnt
 }
 
 // Cap returns the total capacity of the connectionHeap

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"runtime"
 	"strconv"
@@ -78,6 +79,8 @@ type Connection struct {
 
 	// connection object
 	conn          net.Conn
+	remoteIP      netip.Addr
+	ipEvictionGen uint64
 	totalReceived int64
 	// value of totalReceived once the current response is fully read; 0 if unknown
 	expectedReceived int64
@@ -183,6 +186,9 @@ func newConnection(address string, timeout time.Duration) (*Connection, Error) {
 		return nil, errToAerospikeErr(nil, err)
 	}
 	newConn.conn = conn
+	if addr, ok := conn.RemoteAddr().(*net.TCPAddr); ok {
+		newConn.remoteIP = addr.AddrPort().Addr().Unmap()
+	}
 	newConn.peerProbe = newSocketProbe(conn)
 	newConn.limitReader = &io.LimitedReader{R: conn, N: 0}
 
@@ -263,6 +269,9 @@ func (ctn *Connection) Write(buf []byte) (total int, aerr Error) {
 	if ctn.node != nil {
 		ctn.node.incrErrorCount()
 		ctn.node.stats.ConnectionsFailed.IncrementAndGet()
+		if socketError(err) {
+			ctn.node.dropConnectionsToIP(ctn)
+		}
 	}
 
 	return total, aerr
@@ -308,6 +317,9 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 	if ctn.node != nil {
 		ctn.node.incrErrorCount()
 		ctn.node.stats.ConnectionsFailed.IncrementAndGet()
+		if socketError(err) {
+			ctn.node.dropConnectionsToIP(ctn)
+		}
 	}
 
 	// the line should happen before .Close()
@@ -316,6 +328,16 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 	}
 
 	return total, aerr
+}
+
+// socketError returns true for a timeout or a connection error from the
+// socket, as opposed to a passed deadline or a connection closed locally.
+func socketError(err error) bool {
+	if errors.Is(err, net.ErrClosed) {
+		return false
+	}
+	var nerr net.Error
+	return errors.As(err, &nerr) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // IsConnected returns true if the connection is not closed yet.

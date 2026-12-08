@@ -18,8 +18,10 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -83,6 +85,12 @@ type Node struct {
 	connections     connectionHeap
 	connectionCount iatomic.Int
 
+	// the host name can resolve to several IPs; pooled connections to an IP
+	// that timed out are dropped (see dropConnectionsToIP)
+	firstRemoteIP atomic.Pointer[netip.Addr]
+	multiRemoteIP atomic.Bool
+	ipEviction    atomic.Pointer[remoteIPEviction]
+
 	partitionGeneration iatomic.Int
 	referenceCount      iatomic.Int
 	failures            iatomic.Int
@@ -97,6 +105,12 @@ type Node struct {
 
 	serverVersion version.Version
 	isOrphan      iatomic.Bool
+}
+
+// remoteIPEviction marks the pooled connections to ip opened before gen as dead.
+type remoteIPEviction struct {
+	ip  netip.Addr
+	gen uint64
 }
 
 // NewNode initializes a server node with connection parameters.
@@ -544,6 +558,7 @@ func (nd *Node) newConnection(overrideThreshold bool) (*Connection, Error) {
 
 	nd.stats.ConnectionsSuccessful.IncrementAndGet()
 	conn.setIdleTimeout(clusterClientPolicy.IdleTimeout)
+	nd.trackRemoteIP(conn)
 
 	return conn, nil
 }
@@ -623,6 +638,10 @@ func (nd *Node) getConnectionWithHint(totalTimeout, socketTimeout time.Duration,
 // closed and discarded.
 func (nd *Node) putConnectionWithHint(conn *Connection, hint byte) bool {
 	conn.refresh()
+	if nd.multiRemoteIP.Load() && nd.evicted(conn) {
+		conn.Close()
+		return false
+	}
 	if !nd.active.Get() || !nd.connections.Offer(conn, hint) {
 		nd.stats.ConnectionsPoolOverflow.IncrementAndGet()
 		conn.Close()
@@ -636,6 +655,53 @@ func (nd *Node) putConnectionWithHint(conn *Connection, hint byte) bool {
 // closed and discarded.
 func (nd *Node) PutConnection(conn *Connection) {
 	nd.putConnectionWithHint(conn, 0)
+}
+
+// trackRemoteIP records whether the node's connections reach more than one IP.
+func (nd *Node) trackRemoteIP(conn *Connection) {
+	if !conn.remoteIP.IsValid() {
+		return
+	}
+	if e := nd.ipEviction.Load(); e != nil {
+		conn.ipEvictionGen = e.gen
+	}
+	if nd.multiRemoteIP.Load() {
+		return
+	}
+	ip := conn.remoteIP
+	if !nd.firstRemoteIP.CompareAndSwap(nil, &ip) && *nd.firstRemoteIP.Load() != ip {
+		nd.multiRemoteIP.Store(true)
+	}
+}
+
+// evicted returns true if conn was opened to an IP before it timed out.
+func (nd *Node) evicted(conn *Connection) bool {
+	e := nd.ipEviction.Load()
+	return e != nil && conn.ipEvictionGen < e.gen && conn.remoteIP == e.ip
+}
+
+// dropConnectionsToIP closes the idle pooled connections to the remote IP of
+// a connection that hit a network error. Connections to that IP in use are
+// closed when they are returned to the pool.
+func (nd *Node) dropConnectionsToIP(failed *Connection) {
+	if !nd.multiRemoteIP.Load() || !failed.remoteIP.IsValid() {
+		return
+	}
+
+	for {
+		old := nd.ipEviction.Load()
+		e := &remoteIPEviction{ip: failed.remoteIP, gen: 1}
+		if old != nil {
+			e.gen = old.gen + 1
+		}
+		if nd.ipEviction.CompareAndSwap(old, e) {
+			break
+		}
+	}
+
+	if dropped := nd.connections.dropRemoteIP(failed.remoteIP); dropped > 0 {
+		logger.Logger.Debug("Node %s: closed %d idle connections to %s after a network error", nd.String(), dropped, failed.remoteIP.String())
+	}
 }
 
 // InvalidateConnection closes and discards a connection from the pool.
