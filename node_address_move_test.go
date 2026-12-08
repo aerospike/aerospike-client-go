@@ -798,6 +798,29 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(opened.GetNodes()).To(gm.HaveLen(1))
 		})
 
+		gg.It("does not move a node seeded through a load balancer that advertises an IP", func() {
+			lan := nonLoopbackIPv4()
+			if lan == nil {
+				gg.Skip("no non-loopback IPv4 address to bind")
+			}
+			balancer := registerHostname("balancer", lan)
+			port := freePortOn(first, lan)
+			startServer(lan, port, nodeA).advertiseService(net.JoinHostPort(first.String(), strconv.Itoa(port)))
+			live := startServer(first, port, nodeA)
+
+			opened := connectWith(balancer, port, 500*time.Millisecond, time.Hour)
+			old := nodeNamed(opened, nodeA)
+			gm.Expect(old.host.Name).To(gm.Equal(first.String()))
+			gm.Expect(old.failoverHostname).To(gm.BeEmpty())
+
+			lookups := lookupCount(balancer)
+			live.close()
+
+			failTends(opened, old, 1, moveFailedTends+1)
+			gm.Expect(lookupCount(balancer)).To(gm.Equal(lookups))
+			gm.Expect(nodeOnAddress(opened, nodeA, lan)).To(gm.BeFalse())
+		})
+
 		gg.It("looks up the hostname on the tend goroutine", func() {
 			const delay = 300 * time.Millisecond
 			hostname := registerHostname("slow", first, second)
@@ -1184,6 +1207,7 @@ type stubNodeServer struct {
 	nodeTurns        []string
 	alternatePeers   string
 	peersGeneration  string
+	service          string
 }
 
 func newStubNodeServer(ip net.IP, port int, nodeName string) (*stubNodeServer, error) {
@@ -1241,6 +1265,14 @@ func (server *stubNodeServer) setPeersGeneration(generation int) {
 func (server *stubNodeServer) setAlternatePeers(peers string) {
 	server.mu.Lock()
 	server.alternatePeers = peers
+	server.mu.Unlock()
+}
+
+// advertiseService makes the server answer the standard service command with
+// address, like a node seen through a load balancer.
+func (server *stubNodeServer) advertiseService(address string) {
+	server.mu.Lock()
+	server.service = address
 	server.mu.Unlock()
 }
 
@@ -1443,6 +1475,11 @@ func (server *stubNodeServer) infoValue(command, peers, replicas, nodeName strin
 		return replicas, true
 	case "peers-clear-std":
 		return peers, true
+	case "service-clear-std":
+		server.mu.Lock()
+		service := server.service
+		server.mu.Unlock()
+		return service, service != ""
 	case "service-clear-alt", "peers-clear-alt":
 		server.mu.Lock()
 		alternatePeers := server.alternatePeers
