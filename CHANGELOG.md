@@ -1,5 +1,12 @@
 # Change History
 
+## December 8 2026: v6.16.3
+
+Minor backported fix release.
+
+- **Fixes**
+  - [CLIENT-6138] Fixed where BatchDelete returned PARAMETER_ERROR when FilterExpression was set only on BatchDeletePolicy.
+
 ## December 1 2026: v6.16.2
 
 Minor backported fix release.
