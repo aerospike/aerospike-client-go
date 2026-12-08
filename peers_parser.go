@@ -16,6 +16,7 @@ package aerospike
 
 import (
 	"io"
+	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -121,7 +122,8 @@ type peerListParser struct {
 	// translatedHosts collects the current peer's hosts that translation changed.
 	translatedHosts map[*Host]bool
 
-	// advertisedHosts collects the current peer's hosts before translation.
+	// advertisedHosts collects the current peer's hosts as host and port before
+	// translation.
 	advertisedHosts []string
 }
 
@@ -254,6 +256,10 @@ func (p *peerListParser) ParseHost(host string) (*Host, Error) {
 		}
 	}
 
+	if p.cluster != nil && p.cluster.viewChangeObserver != nil {
+		p.advertisedHosts = append(p.advertisedHosts, net.JoinHostPort(addr, strconv.Itoa(port)))
+	}
+
 	changed := false
 	if p.cluster != nil && p.cluster.addressTranslator != nil {
 		translated, err := p.cluster.translate(p.nodeName, p.tlsName, addr, port)
@@ -322,9 +328,6 @@ func (p *peerListParser) readHosts(tlsName string) ([]*Host, Error) {
 		}
 
 		p.parsedHostCount++
-		if p.cluster != nil && p.cluster.viewChangeObserver != nil {
-			p.advertisedHosts = append(p.advertisedHosts, hostStr)
-		}
 		host, err := p.ParseHost(hostStr)
 		if err != nil {
 			return nil, aeroerr
@@ -374,7 +377,10 @@ func (p *peerListParser) readPeer() (*peer, Error) {
 	p.nodeName = nodeName
 	p.tlsName = tlsName
 	p.translatedHosts = nil
-	p.advertisedHosts = p.advertisedHosts[:0]
+	p.advertisedHosts = nil
+	if p.cluster != nil && p.cluster.viewChangeObserver != nil {
+		p.advertisedHosts = []string{}
+	}
 	hostList, err := p.readHosts(tlsName)
 	if err != nil {
 		return nil, err
@@ -388,10 +394,7 @@ func (p *peerListParser) readPeer() (*peer, Error) {
 		return nil, aeroerr
 	}
 
-	nodeData := &peer{nodeName: nodeName, tlsName: tlsName, hosts: hostList, translated: p.translatedHosts}
-	if len(p.advertisedHosts) > 0 {
-		nodeData.advertised = strings.Join(p.advertisedHosts, ",")
-	}
+	nodeData := &peer{nodeName: nodeName, tlsName: tlsName, hosts: hostList, translated: p.translatedHosts, advertised: p.advertisedHosts}
 	return nodeData, nil
 }
 

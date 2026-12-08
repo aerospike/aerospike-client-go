@@ -198,6 +198,14 @@ func (translator *nodeNameViewTranslator) OnClusterViewChanged(int64) {
 
 var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), func() {
 
+	const viewNameA, viewNameB = "BB9A000000000001", "BB9B000000000001"
+
+	tendTwice := func(client *Client) {
+		for range 2 {
+			_ = client.cluster.tend()
+		}
+	}
+
 	newClusterWithNodes := func(observer ClusterViewChangeObserver, nodes ...*Node) *Cluster {
 		cluster := &Cluster{viewChangeObserver: observer, translatorName: "static-map"}
 		cluster.nodes.Set(nodes)
@@ -225,6 +233,101 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		cluster.notifyClusterViewChanged()
 		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(2)))
 		gm.Expect(observer.lastViewCount.Load()).To(gm.Equal(int64(2)))
+	})
+
+	gg.It("fires when a node is replaced by a new node with the same name and address", func() {
+		observer := &countingViewObserver{}
+		nodeA := &Node{name: "A", host: NewHost("10.0.0.1", 3000)}
+		cluster := newClusterWithNodes(observer, nodeA)
+		cluster.notifyClusterViewChanged()
+
+		cluster.nodes.Set([]*Node{{name: "A", host: NewHost("10.0.0.1", 3000)}})
+		cluster.notifyClusterViewChanged()
+		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(1)))
+
+		cluster.notifyClusterViewChanged()
+		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(1)), "an unchanged view must not fire again")
+	})
+
+	// openTwoNodeViewClient starts nodes A and B on fake servers, with A's peers
+	// entry for B listing advertisedB, and opens a client whose translator sends
+	// every address of a node to that node's server. The client tends only when
+	// the spec calls tend. advertise changes A's entry for B under a new peers
+	// generation.
+	openTwoNodeViewClient := func(advertisedB string) (client *Client, translator *nodeNameViewTranslator, advertise func(generation int, advertisedB string), serverB *fakeInfoServer) {
+		serverA, err := newFakeInfoServer()
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(serverA.close)
+		serverB, err = newFakeInfoServer()
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(serverB.close)
+
+		advertise = func(generation int, advertisedB string) {
+			serverA.setReply("peers-clear-std", fmt.Sprintf("%d,3000,[[%s,,[%s]]]", generation, viewNameB, advertisedB))
+			serverB.setReply("peers-clear-std", fmt.Sprintf("%d,3000,[[%s,,[10.0.0.1:3000]]]", generation, viewNameA))
+			for _, server := range []*fakeInfoServer{serverA, serverB} {
+				server.setReply("peers-generation", fmt.Sprint(generation))
+			}
+		}
+		for name, server := range map[string]*fakeInfoServer{viewNameA: serverA, viewNameB: serverB} {
+			server.setReply("node", name)
+			server.setReply("replicas", stubReplicas(false))
+		}
+		advertise(1, advertisedB)
+
+		translator = &nodeNameViewTranslator{servers: map[string]*Host{viewNameA: serverA.host(), viewNameB: serverB.host()}}
+		policy := discoveryPluginPolicy(nil, translator)
+		policy.TendInterval = time.Hour
+		policy.Timeout = time.Second
+		client, err = NewClientWithPolicyAndHost(policy, serverA.host())
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(client.Close)
+		tendTwice(client)
+		gm.Expect(client.GetNodes()).To(gm.HaveLen(2))
+		gm.Expect(translator.notifications.Load()).To(gm.BeZero())
+		return client, translator, advertise, serverB
+	}
+
+	// expectNodeBUnchanged checks that node B is still reached on its own
+	// server, so a notification can only come from its advertised addresses.
+	expectNodeBUnchanged := func(client *Client, serverB *fakeInfoServer) {
+		gm.Expect(client.GetNodes()).To(gm.HaveLen(2))
+		gm.Expect(nodeNamed(client, viewNameB).GetHost()).To(gm.Equal(serverB.host()))
+	}
+
+	gg.It("does not fire when a peer's advertised address only adds or drops the default port", func() {
+		client, translator, advertise, serverB := openTwoNodeViewClient("10.0.0.2:3000")
+
+		advertise(2, "10.0.0.2")
+		tendTwice(client)
+		gm.Expect(translator.notifications.Load()).To(gm.BeZero(), "the same address without the default port is not a change")
+
+		advertise(3, "10.0.0.2:3000")
+		tendTwice(client)
+		gm.Expect(translator.notifications.Load()).To(gm.BeZero(), "the same address with the default port is not a change")
+
+		advertise(4, "10.0.0.22")
+		tendTwice(client)
+		gm.Expect(translator.notifications.Load()).To(gm.Equal(int64(1)), "a different address is a change")
+		expectNodeBUnchanged(client, serverB)
+	})
+
+	gg.It("fires when a peer's advertised address list becomes empty and when it is filled again", func() {
+		client, translator, advertise, serverB := openTwoNodeViewClient("10.0.0.2:3000")
+
+		advertise(2, "")
+		tendTwice(client)
+		gm.Expect(translator.notifications.Load()).To(gm.Equal(int64(1)), "an emptied list is a change")
+		expectNodeBUnchanged(client, serverB)
+
+		advertise(3, "")
+		tendTwice(client)
+		gm.Expect(translator.notifications.Load()).To(gm.Equal(int64(1)), "a list that stays empty is not a change")
+
+		advertise(4, "10.0.0.2:3000")
+		tendTwice(client)
+		gm.Expect(translator.notifications.Load()).To(gm.Equal(int64(2)), "a list filled again is a change")
+		expectNodeBUnchanged(client, serverB)
 	})
 
 	gg.It("fires when a node's advertised address changes but the client still reaches it the same way", func() {

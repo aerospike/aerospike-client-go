@@ -61,8 +61,9 @@ type Node struct {
 	// concurrently for one node, so it needs no lock.
 	moveAddress string
 	// advertisedHosts is the host list the server last advertised for this
-	// node, before translation. Only accessed within cluster tend goroutine.
-	advertisedHosts string
+	// node, before translation, or nil before it is first recorded. Only
+	// accessed within cluster tend goroutine.
+	advertisedHosts []string
 	// dialedHost is the address the node answered on when it was validated.
 	// It differs from host when load balancer detection replaced host.
 	dialedHost  *Host

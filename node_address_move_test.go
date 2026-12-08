@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	gg "github.com/onsi/ginkgo/v2"
@@ -296,6 +297,51 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 		gm.Expect(record).ToNot(gm.BeNil())
 		gm.Expect(opened.GetNodes()).To(gm.HaveLen(1))
 		gm.Expect(old.IsActive()).To(gm.BeFalse())
+	})
+
+	gg.It("reports a moved node's new advertised address when the node advertising it missed the move tend", func() {
+		hostA := registerHostname("advertised", first)
+		port := freePortOn(first, second)
+		a1 := startServer(first, port, nodeA)
+		b := startServer(first, 0, nodeB)
+		peersOfA := "1,3000,[[" + nodeB + ",,[" + net.JoinHostPort(first.String(), strconv.Itoa(b.port())) + "]]]"
+		a1.setPeers(peersOfA)
+		advertiseA := func(generation int, address string) {
+			b.setPeers(fmt.Sprintf("%d,3000,[[%s,,[%s]]]", generation, nodeA, net.JoinHostPort(address, strconv.Itoa(port))))
+			b.setPeersGeneration(generation)
+		}
+		advertiseA(1, hostA)
+
+		translator := &countingPassThroughTranslator{}
+		policy := NewClientPolicy()
+		policy.Timeout = 500 * time.Millisecond
+		policy.TendInterval = time.Hour
+		policy.AddressTranslator = translator
+		opened, err := NewClientWithPolicyAndHost(policy, NewHost(hostA, port))
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		client = opened
+		gm.Expect(opened.GetNodes()).To(gm.HaveLen(2))
+		old := nodeNamed(opened, nodeA)
+		_ = opened.cluster.tend()
+		baseline := translator.notifications.Load()
+
+		setAddresses(hostA, first, second)
+		startServer(second, port, nodeA).setPeers(peersOfA)
+		a1.close()
+		failTends(opened, old, 1, moveFailedTends-1)
+		liveB := nodeNamed(opened, nodeB)
+		b.setPeers("1,3000,[[")
+		_ = opened.cluster.tend()
+		gm.Expect(nodeOnAddress(opened, nodeA, second)).To(gm.BeTrue(), "node A did not move")
+		gm.Expect(liveB.failures.Get()).To(gm.Equal(1), "node B's peers must not be read in the move tend")
+		afterMove := translator.notifications.Load()
+		gm.Expect(afterMove).To(gm.Equal(baseline+1), "the move should raise one view change")
+
+		advertiseA(2, "a-renamed.move.test")
+		_ = opened.cluster.tend()
+		gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeIdenticalTo(liveB))
+		gm.Expect(liveB.failures.Get()).To(gm.BeZero(), "node B's peers must be read in the tend after the move")
+		gm.Expect(translator.notifications.Load()).To(gm.Equal(afterMove+1), "the moved node's new advertised address should raise one view change")
 	})
 
 	gg.It("moves every node when they all sit on the dead address", func() {
@@ -1111,6 +1157,17 @@ func portFreeOn(port int, ips []net.IP) bool {
 	return true
 }
 
+// countingPassThroughTranslator leaves addresses unchanged and counts view
+// change notifications.
+type countingPassThroughTranslator struct {
+	passThroughAddressTranslator
+	notifications atomic.Int64
+}
+
+func (translator *countingPassThroughTranslator) OnClusterViewChanged(int64) {
+	translator.notifications.Add(1)
+}
+
 type stubNodeServer struct {
 	listener net.Listener
 	nodeName string
@@ -1126,6 +1183,7 @@ type stubNodeServer struct {
 	hangs            []time.Duration
 	nodeTurns        []string
 	alternatePeers   string
+	peersGeneration  string
 }
 
 func newStubNodeServer(ip net.IP, port int, nodeName string) (*stubNodeServer, error) {
@@ -1168,6 +1226,13 @@ func (server *stubNodeServer) setOwnsPartitions(ownsPartitions bool) {
 func (server *stubNodeServer) setPeers(peers string) {
 	server.mu.Lock()
 	server.peers = peers
+	server.mu.Unlock()
+}
+
+// setPeersGeneration sets the peers generation the server reports, "1" until set.
+func (server *stubNodeServer) setPeersGeneration(generation int) {
+	server.mu.Lock()
+	server.peersGeneration = strconv.Itoa(generation)
 	server.mu.Unlock()
 }
 
@@ -1362,8 +1427,16 @@ func (server *stubNodeServer) infoValue(command, peers, replicas, nodeName strin
 	switch command {
 	case "node":
 		return nodeName, true
-	case "partition-generation", "peers-generation":
+	case "partition-generation":
 		return "1", true
+	case "peers-generation":
+		server.mu.Lock()
+		generation := server.peersGeneration
+		server.mu.Unlock()
+		if generation == "" {
+			return "1", true
+		}
+		return generation, true
 	case "build":
 		return "8.1.0.0", true
 	case "replicas":

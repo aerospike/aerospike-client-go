@@ -80,7 +80,7 @@ type Cluster struct {
 	// Cluster view snapshot for change notification.
 	// Only accessed within cluster tend goroutine.
 	viewChangeCount   int64
-	lastClusterView   map[string]Host
+	lastClusterView   map[string]clusterViewEntry
 	advertisedChanged bool
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
@@ -724,18 +724,26 @@ func (clstr *Cluster) warnAddressCollision(nodeName, otherNodeName string, host 
 // recorded list. A node seen for the first time is recorded without a change.
 func (clstr *Cluster) trackAdvertisedHosts(candidates []*peer) {
 	for _, candidate := range candidates {
-		if candidate.advertised == "" {
+		if candidate.advertised == nil {
 			continue
 		}
 		node := clstr.nodesMap.Get(candidate.nodeName)
 		if node == nil {
 			continue
 		}
-		if node.advertisedHosts != "" && node.advertisedHosts != candidate.advertised {
+		if node.advertisedHosts != nil && !slices.Equal(node.advertisedHosts, candidate.advertised) {
 			clstr.advertisedChanged = true
 		}
 		node.advertisedHosts = candidate.advertised
 	}
+}
+
+// clusterViewEntry is one node of the view reported to the translator's
+// observer. A node replaced by a new one counts as a change even when its
+// address is the same.
+type clusterViewEntry struct {
+	node *Node
+	host Host
 }
 
 // notifyClusterViewChanged tells the translator's observer when the node set,
@@ -750,9 +758,9 @@ func (clstr *Cluster) notifyClusterViewChanged() {
 	clstr.advertisedChanged = false
 
 	liveNodes := clstr.GetNodes()
-	currentView := make(map[string]Host, len(liveNodes))
+	currentView := make(map[string]clusterViewEntry, len(liveNodes))
 	for _, liveNode := range liveNodes {
-		currentView[liveNode.name] = *liveNode.host
+		currentView[liveNode.name] = clusterViewEntry{node: liveNode, host: *liveNode.host}
 	}
 
 	if clstr.lastClusterView == nil || clstr.constructing() {
@@ -823,6 +831,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	}
 
 	replacement := clstr.createNode(&nv)
+	replacement.advertisedHosts = node.advertisedHosts
 	peers.addNode(node.name, replacement)
 	partMap.InitDoVal(clstr.getPartitions().clone, func(partitions partitionMap) {
 		replacement.refreshPartitions(peers, partitions, true)

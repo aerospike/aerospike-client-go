@@ -102,6 +102,7 @@ type peer struct {
 	// translated holds the hosts the address translator changed from what the server advertised.
 	translated map[*Host]bool
 	// advertised is the host list as the server advertised it, before
-	// translation. Set only when the translator observes view changes.
-	advertised string
+	// translation, empty when the server listed no address. Nil unless the
+	// translator observes view changes.
+	advertised []string
 }
