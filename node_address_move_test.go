@@ -900,19 +900,37 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			return hung
 		}
 
-		gg.It("connects only to the first address when it answers", func() {
+		gg.It("validates on the connection that won the race and pins the peer to that address", func() {
 			cluster := openCluster(2*time.Second, time.Hour)
 			live := startServer(first, port, nodeB)
 			other := startServer(second, port, nodeB)
 
-			nv, err, _ := validate(cluster, registerHostname("first", first, second))
+			nv, err, _ := validate(cluster, registerHostname("reuse", first, second))
 
 			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(nv.name).To(gm.Equal(nodeB))
 			gm.Expect(nv.primaryHost.Name).To(gm.Equal(first.String()))
+			gm.Expect(nv.connectHost.Name).To(gm.Equal(first.String()))
+			gm.Expect(nv.connectHost.Port).To(gm.Equal(port))
 			accepts, _ := live.acceptStats()
-			gm.Expect(accepts).To(gm.Equal(2), "one probe and one validation connection")
+			gm.Expect(accepts).To(gm.Equal(1), "the winning connection is validated, not dialed again")
 			accepts, _ = other.acceptStats()
 			gm.Expect(accepts).To(gm.Equal(0))
+		})
+
+		gg.It("joins a peer whose login outlasts the tend interval but not LoginTimeout", func() {
+			const interval = 200 * time.Millisecond
+			seed := startServer(first, freePortOn(first), nodeA)
+			cluster := connectAsUser(first.String(), seed.port(), 2*time.Second, interval, 2*time.Second).cluster
+			live := startServer(first, port, nodeB)
+			live.setLoginDelay(3 * interval)
+
+			nv, err, elapsed := validate(cluster, registerHostname("slowlogin", first, second))
+
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(nv.name).To(gm.Equal(nodeB))
+			gm.Expect(nv.connectHost.Name).To(gm.Equal(first.String()))
+			gm.Expect(elapsed).To(gm.BeNumerically(">=", 3*interval), "login keeps LoginTimeout, not the tend interval")
 		})
 
 		gg.It("starts the next address after the stagger delay when an address hangs", func() {
@@ -1281,6 +1299,7 @@ type stubNodeServer struct {
 	conns            []net.Conn
 	silent           bool
 	silentAfterLogin bool
+	loginDelay       time.Duration
 	accepts          int
 	firstAccept      time.Time
 	hangs            []time.Duration
@@ -1371,6 +1390,13 @@ func (server *stubNodeServer) setSilent() {
 func (server *stubNodeServer) setSilentAfterLogin() {
 	server.mu.Lock()
 	server.silentAfterLogin = true
+	server.mu.Unlock()
+}
+
+// setLoginDelay makes the server wait delay before answering each login.
+func (server *stubNodeServer) setLoginDelay(delay time.Duration) {
+	server.mu.Lock()
+	server.loginDelay = delay
 	server.mu.Unlock()
 }
 
@@ -1474,6 +1500,7 @@ func (server *stubNodeServer) serveConnection(conn net.Conn) {
 	server.mu.Lock()
 	silent := server.silent
 	silentAfterLogin := server.silentAfterLogin
+	loginDelay := server.loginDelay
 	nodeName := server.nodeName
 	server.mu.Unlock()
 	if silent {
@@ -1493,6 +1520,7 @@ func (server *stubNodeServer) serveConnection(conn net.Conn) {
 		}
 
 		if header.Type == uint8(_MSG_TYPE) {
+			time.Sleep(loginDelay)
 			if _, err := conn.Write(stubLoginReply()); err != nil {
 				return
 			}

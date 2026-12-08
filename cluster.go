@@ -842,7 +842,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		seedOnlyCluster:  clientPolicy.SeedOnlyCluster,
 		failoverHostname: node.failoverHostname,
 	}
-	if err := nv.validateAliasWithin(clstr, host, moveTimeout(clientPolicy), true); err != nil {
+	if err := nv.validateAliasWithin(clstr, host, nil, moveTimeout(clientPolicy), true); err != nil {
 		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.failoverHostname, err)
 		return
 	}

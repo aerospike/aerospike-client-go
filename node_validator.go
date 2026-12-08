@@ -143,8 +143,8 @@ func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 	}
 
 	var validationErr Error
-	for alias := attempt.next(); alias != nil; alias = attempt.next() {
-		if err := ndv.validateAlias(cluster, alias); err != nil {
+	for alias, socket := attempt.next(); alias != nil; alias, socket = attempt.next() {
+		if err := ndv.validateAliasWithin(cluster, alias, socket, policy.Timeout/2, false); err != nil {
 			logger.Logger.Debug("Aliases %s failed: %s", alias, err)
 			if validationErr == nil {
 				validationErr = err
@@ -182,15 +182,17 @@ type staggeredConnect struct {
 	failures   Error
 }
 
-// next returns the first address to connect and drops it and the failed ones
-// from unanswered. It returns nil when every connect failed or the deadline passed.
-func (attempt *staggeredConnect) next() *Host {
+// next returns the first address to connect with its open socket, and drops
+// it and the failed ones from unanswered. It returns nil when every connect
+// failed or the deadline passed.
+func (attempt *staggeredConnect) next() (*Host, net.Conn) {
 	ctx, cancel := context.WithDeadline(context.Background(), attempt.deadline)
 	defer cancel()
 
 	type result struct {
-		index int
-		err   error
+		index  int
+		socket net.Conn
+		err    error
 	}
 	results := make(chan result)
 	var dialer net.Dialer
@@ -221,7 +223,7 @@ func (attempt *staggeredConnect) next() *Host {
 		if started < len(aliases) {
 			start = startNext.C
 		} else if pending == 0 {
-			return nil
+			return nil, nil
 		}
 
 		select {
@@ -231,13 +233,13 @@ func (attempt *staggeredConnect) next() *Host {
 			pending++
 			address := net.JoinHostPort(aliases[index].Name, strconv.Itoa(aliases[index].Port))
 			go func() {
-				conn, err := dialer.DialContext(ctx, "tcp", address)
-				if err == nil {
-					conn.Close()
-				}
+				socket, err := dialer.DialContext(ctx, "tcp", address)
 				select {
-				case results <- result{index: index, err: err}:
+				case results <- result{index: index, socket: socket, err: err}:
 				case <-ctx.Done():
+					if socket != nil {
+						socket.Close()
+					}
 				}
 			}()
 			startNext.Reset(attempt.delay)
@@ -245,17 +247,17 @@ func (attempt *staggeredConnect) next() *Host {
 			pending--
 			if r.err == nil {
 				finished[r.index] = true
-				return aliases[r.index]
+				return aliases[r.index], r.socket
 			}
 			if ctx.Err() != nil {
-				return nil
+				return nil, nil
 			}
 			finished[r.index] = true
 			logger.Logger.Debug("Aliases %s failed: %s", aliases[r.index], r.err)
 			attempt.failures = chainErrors(errToAerospikeErr(nil, r.err), attempt.failures)
 			startNext.Reset(0)
 		case <-ctx.Done():
-			return nil
+			return nil, nil
 		}
 	}
 }
@@ -297,16 +299,23 @@ func (ndv *nodeValidator) setAliases(host *Host) Error {
 }
 
 func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
-	return ndv.validateAliasWithin(cluster, alias, cluster.clientPolicy.Load().Timeout/2, false)
+	return ndv.validateAliasWithin(cluster, alias, nil, cluster.clientPolicy.Load().Timeout/2, false)
 }
 
-// validateAliasWithin validates alias with timeout bounding the dial. With
+// validateAliasWithin validates alias with timeout bounding the dial. A non-nil
+// socket already connected to alias is used instead of dialing. With
 // boundLoginAndInfo, the same deadline also bounds the login and info requests.
-func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, timeout time.Duration, boundLoginAndInfo bool) Error {
+func (ndv *nodeValidator) validateAliasWithin(cluster *Cluster, alias *Host, socket net.Conn, timeout time.Duration, boundLoginAndInfo bool) Error {
 	clientPolicy := *cluster.clientPolicy.Load()
 	clientPolicy.Timeout = timeout
 	deadline := time.Now().Add(timeout)
-	conn, err := NewConnection(&clientPolicy, alias)
+	var conn *Connection
+	var err Error
+	if socket != nil {
+		conn, err = newConnectionFromSocket(&clientPolicy, alias, socket)
+	} else {
+		conn, err = NewConnection(&clientPolicy, alias)
+	}
 	if err != nil {
 		return err
 	}
