@@ -175,4 +175,30 @@ var _ = gg.Describe("Zero-node re-seed", gg.Label("discovery"), func() {
 		gm.Eventually(provider.calls.Load, "2s", "10ms").Should(gm.Equal(int64(2)))
 		gm.Eventually(client.cluster.GetSeeds, "2s", "10ms").Should(gm.ContainElement(*freshSeed))
 	})
+
+	gg.It("does not request an urgent refresh while a seed-only cluster still has a node", func() {
+		server, err := newStubNodeServer(net.ParseIP("127.0.0.1"), 0, "BB9A000000000001")
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(server.close)
+		liveSeed := NewHost("127.0.0.1", server.port())
+		provider := &scriptedSeedProvider{
+			results:  [][]*Host{{liveSeed, deadSeed}},
+			periodic: true,
+		}
+		clientPolicy := policy(provider, DiscoveryExecutionThread, time.Hour)
+		clientPolicy.TendInterval = time.Hour
+		clientPolicy.SeedOnlyCluster = true
+		client, clientErr := NewClientWithPolicyAndHost(clientPolicy, liveSeed, deadSeed)
+		gm.Expect(clientErr).ToNot(gm.HaveOccurred())
+		gg.DeferCleanup(client.Close)
+		gm.Expect(client.GetNodes()).To(gm.HaveLen(1))
+		client.cluster.seedRefresher.markTending()
+
+		for range 3 {
+			_ = client.cluster.tend()
+		}
+
+		gm.Expect(client.cluster.seedRefresher.lastUrgent.Load()).To(gm.BeZero())
+		gm.Expect(client.GetNodes()).To(gm.HaveLen(1))
+	})
 })

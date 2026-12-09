@@ -323,6 +323,10 @@ func (nd *Node) verifyPeersGeneration(infoMap map[string]string, peers *peers) E
 	}
 
 	peers.genChanged.Or(nd.peersGeneration.Get() != gen)
+	if nd.cluster.clientPolicy.Load().SeedOnlyCluster {
+		// sake for backward compatibility, not needed though for seed-only cluster
+		nd.peersGeneration.Set(gen)
+	}
 	return nil
 }
 
@@ -376,9 +380,11 @@ func (nd *Node) refreshPartitions(peers *peers, partitions partitionMap, freshly
 	// Do not refresh peers when node connection has already failed during this cluster tend iteration.
 	// Also, avoid "split cluster" case where this node thinks it's a 1-node cluster.
 	// Unchecked, such a node can dominate the partition map and cause all other
-	// nodes to be dropped.
+	// nodes to be dropped. A seed-only cluster does not read peers, so it has no
+	// peer count to check.
 	if !freshlyAdded {
-		if nd.failures.Get() > 0 || !nd.active.Get() || (nd.peersCount.Get() == 0 && peers.refreshCount.Get() > 1) {
+		seedOnlyCluster := nd.cluster.clientPolicy.Load().SeedOnlyCluster
+		if nd.failures.Get() > 0 || !nd.active.Get() || (!seedOnlyCluster && nd.peersCount.Get() == 0 && peers.refreshCount.Get() > 1) {
 			return
 		}
 	}

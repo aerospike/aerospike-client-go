@@ -42,6 +42,7 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 		nodeA        = "BB9A000000000001"
 		nodeB        = "BB9B000000000001"
 		nodeC        = "BB9C000000000001"
+		nodeD        = "BB9D000000000001"
 		namespace    = "test"
 	)
 
@@ -1064,6 +1065,50 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(err).ToNot(gm.HaveOccurred())
 			gm.Expect(nodesToAdd).To(gm.HaveKey(nodeB))
 			gm.Expect(nodesToAdd).To(gm.HaveKey(nodeC))
+		})
+	})
+
+	gg.Context("seed-only cluster", func() {
+		connectToSeeds := func(seeds ...*stubNodeServer) *Client {
+			policy := NewClientPolicy()
+			policy.TendInterval = time.Hour
+			policy.SeedOnlyCluster = true
+			hosts := make([]*Host, len(seeds))
+			for i, seed := range seeds {
+				hosts[i] = NewHost(first.String(), seed.port())
+			}
+			opened, err := NewClientWithPolicyAndHost(policy, hosts...)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			client = opened
+			return opened
+		}
+
+		gg.It("takes the node that replaced a seed and never a peer", func() {
+			replaced := startServer(first, freePortOn(first), nodeA)
+			kept := startServer(first, freePortOn(first), nodeB)
+			peerServer := startServer(first, freePortOn(first), nodeD)
+			opened := connectToSeeds(replaced, kept)
+			gm.Expect(opened.GetNodes()).To(gm.ConsistOf(
+				gm.HaveField("GetName()", nodeA),
+				gm.HaveField("GetName()", nodeB),
+			))
+
+			// The open tend connection and every new connection answer as C,
+			// and the kept seed now lists a reachable peer.
+			replaced.answerNodeInTurn(nodeC)
+			replaced.answerNewConnectionsAs(nodeC)
+			kept.setPeers("2,3000,[[" + nodeD + ",,[" + first.String() + ":" + strconv.Itoa(peerServer.port()) + "]]]")
+			kept.setPeersGeneration(2)
+			_ = opened.cluster.tend()
+			_ = opened.cluster.tend()
+
+			gm.Expect(opened.GetNodes()).To(gm.ConsistOf(
+				gm.HaveField("GetName()", nodeB),
+				gm.HaveField("GetName()", nodeC),
+			))
+			replacement := nodeNamed(opened, nodeC)
+			gm.Expect(replacement.IsActive()).To(gm.BeTrue())
+			gm.Expect(replacement.host.Port).To(gm.Equal(replaced.port()))
 		})
 	})
 })
