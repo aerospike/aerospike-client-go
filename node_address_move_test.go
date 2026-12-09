@@ -782,6 +782,41 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(nodeNamed(opened, nodeB).failoverHostname).To(gm.Equal(hostB))
 		})
 
+		gg.It("keeps the TLS name and connects to the new address of a moved node", func() {
+			const tlsName = "node-a.example.com"
+			hostname := registerHostname("tls", first, second)
+			port := freePortOn(first, second)
+			live := startServer(first, port, nodeA)
+			opened := connectWith(hostname, port, 500*time.Millisecond, time.Hour)
+			old := nodeNamed(opened, nodeA)
+			gm.Expect(old).ToNot(gm.BeNil())
+			old.host.TLSName = tlsName
+
+			startServer(second, port, nodeA)
+			live.close()
+			failTends(opened, old, 1, moveFailedTends-1)
+			_ = opened.cluster.tend()
+
+			moved := nodeNamed(opened, nodeA)
+			gm.Expect(moved).ToNot(gm.BeIdenticalTo(old), "the node should be replaced")
+			gm.Expect(moved.GetHost().Name).To(gm.Equal(second.String()), "the moved node reports its new IP")
+			gm.Expect(moved.GetHost().TLSName).To(gm.Equal(tlsName))
+			gm.Expect(moved.dialHost().Name).To(gm.Equal(second.String()))
+			gm.Expect(moved.dialHost().TLSName).To(gm.Equal(tlsName), "the new address keeps the node's TLS name")
+			gm.Expect(moved.failoverHostname).To(gm.Equal(hostname), "the moved node can move again")
+
+			gm.Expect(nodeOwnsPartitions(opened, nodeA, second)).To(gm.BeTrue(), "every master partition routes to the moved node")
+			conn, err := moved.newConnection(true)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			defer conn.Close()
+			remote := conn.conn.RemoteAddr().(*net.TCPAddr)
+			gm.Expect(remote.IP.String()).To(gm.Equal(second.String()), "new connections reach the new address")
+			gm.Expect(remote.Port).To(gm.Equal(port))
+			record, err := opened.Get(nil, mustKey(namespace, "set", 1))
+			gm.Expect(err).ToNot(gm.HaveOccurred(), "a command succeeds through the moved node")
+			gm.Expect(record).ToNot(gm.BeNil())
+		})
+
 		gg.It("does not replace a node with itself when its hostname still resolves only to the failed address", func() {
 			hostname := registerHostname("same", first)
 			port := freePortOn(first, second)
