@@ -879,6 +879,61 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(lookupCount("localhost")).To(gm.Equal(lookups))
 		})
 
+		gg.It("moves a node joined by the hostname it advertises and keeps reporting that hostname", func() {
+			lan := nonLoopbackIPv4()
+			if lan == nil {
+				gg.Skip("no non-loopback IPv4 address to bind")
+			}
+			if !canBindIP(net.IPv6loopback) {
+				gg.Skip("::1 cannot be bound locally")
+			}
+			// The load balancer check dials the advertised hostname through the system resolver.
+			const advertised = "node-a.localhost"
+			resolved, err := origLookup(advertised)
+			if err != nil || !slices.Contains(resolved, first.String()) || !slices.Contains(resolved, net.IPv6loopback.String()) {
+				gg.Skip(advertised + " does not resolve to 127.0.0.1 and ::1")
+			}
+			setAddresses(advertised, first, net.IPv6loopback)
+			balancer := registerHostname("balancer", lan)
+			port := freePortOn(first, net.IPv6loopback, lan)
+			startServer(lan, port, nodeA).advertiseService(net.JoinHostPort(advertised, strconv.Itoa(port)))
+			onFirst := startServer(first, port, nodeA)
+			onIPv6 := startServer(net.IPv6loopback, port, nodeA)
+
+			opened := connectWith(balancer, port, 500*time.Millisecond, time.Hour)
+			old := nodeNamed(opened, nodeA)
+			gm.Expect(old).ToNot(gm.BeNil())
+			gm.Expect(old.GetHost().Name).To(gm.Equal(advertised))
+			gm.Expect(old.failoverHostname).To(gm.BeEmpty())
+
+			pinned, other := onFirst, net.IPv6loopback
+			if net.ParseIP(old.dialHost().Name).Equal(net.IPv6loopback) {
+				pinned, other = onIPv6, first
+			}
+			balancerLookups := lookupCount(balancer)
+			pinned.close()
+			failTends(opened, old, 1, moveFailedTends-1)
+			_ = opened.cluster.tend()
+
+			moved := nodeNamed(opened, nodeA)
+			gm.Expect(moved).ToNot(gm.BeIdenticalTo(old), "the node should be replaced")
+			gm.Expect(old.IsActive()).To(gm.BeFalse())
+			gm.Expect(moved.GetHost()).To(gm.Equal(old.GetHost()), "the moved node keeps reporting its advertised hostname")
+			gm.Expect(net.ParseIP(moved.dialHost().Name).Equal(other)).To(gm.BeTrue(), "the moved node dials %s, want %s", moved.dialHost(), other)
+			gm.Expect(lookupCount(balancer)).To(gm.Equal(balancerLookups), "the balancer hostname is not looked up")
+
+			conn, err := moved.newConnection(true)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			defer conn.Close()
+			gm.Expect(conn.conn.RemoteAddr().(*net.TCPAddr).IP.Equal(other)).To(gm.BeTrue(), "new connections reach the live address")
+			partitions := opened.cluster.getPartitions()[namespace]
+			gm.Expect(partitions).ToNot(gm.BeNil())
+			gm.Expect(partitions.Replicas[0]).To(gm.HaveEach(gm.BeIdenticalTo(moved)), "every master partition routes to the moved node")
+			record, err := opened.Get(nil, mustKey(namespace, "set", 1))
+			gm.Expect(err).ToNot(gm.HaveOccurred(), "a command succeeds through the moved node")
+			gm.Expect(record).ToNot(gm.BeNil())
+		})
+
 		gg.It("looks up the hostname on the tend goroutine", func() {
 			const delay = 300 * time.Millisecond
 			hostname := registerHostname("slow", first, second)

@@ -858,11 +858,15 @@ const moveFailedTends = 3
 // per tend, bounded by moveTimeout, so a dead or silent address cannot stall
 // the tend.
 func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.Guard[partitionMap]) {
-	if node.failures.Get() < moveFailedTends || !node.active.Get() || node.failoverHostname == "" {
+	if node.failures.Get() < moveFailedTends || !node.active.Get() {
+		return
+	}
+	hostname := moveHostname(node)
+	if hostname == "" {
 		return
 	}
 
-	addresses, err := lookupHost(node.failoverHostname)
+	addresses, err := lookupHost(hostname)
 	if err != nil || len(addresses) == 0 {
 		return
 	}
@@ -882,11 +886,11 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		failoverHostname: node.failoverHostname,
 	}
 	if err := nv.validateMoveAddress(clstr, host, moveTimeout(clientPolicy)); err != nil {
-		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.failoverHostname, err)
+		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, hostname, err)
 		return
 	}
 	if nv.name != node.name {
-		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, node.failoverHostname, nv.name, node.name)
+		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, hostname, nv.name, node.name)
 		return
 	}
 	// Moves run before peers are parsed, so the nodes added so far this tend
@@ -895,6 +899,10 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	if owner != nil {
 		clstr.warnAddressCollision(node.name, owner.name, nv.primaryHost)
 		return
+	}
+	if hostname == node.host.Name {
+		// A node joined by its advertised hostname keeps reporting it.
+		nv.primaryHost = node.host
 	}
 
 	replacement := clstr.createNode(&nv)
@@ -908,7 +916,19 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 	if !peers.containsNodeToRemove(node) {
 		peers.addNodesToRemove(node)
 	}
-	logger.Logger.Info("Move node %s %s from %s to %s", node.name, node.failoverHostname, node.dialHost(), replacement.dialHost())
+	logger.Logger.Info("Move node %s %s from %s to %s", node.name, hostname, node.dialHost(), replacement.dialHost())
+}
+
+// moveHostname returns the hostname a failing node is moved by: its failover
+// hostname, else its host when that is a hostname other than localhost.
+func moveHostname(node *Node) string {
+	if node.failoverHostname != "" {
+		return node.failoverHostname
+	}
+	if _, err := netip.ParseAddr(node.host.Name); err == nil || node.host.IsLocalhost() {
+		return ""
+	}
+	return node.host.Name
 }
 
 // nextMoveAddress returns the address after last in addresses, wrapping and

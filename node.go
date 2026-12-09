@@ -55,7 +55,7 @@ type Node struct {
 	hostName string
 	// failoverHostname is resolved again to find a failed node.
 	failoverHostname string
-	// moveAddress is the last failoverHostname address tried, cleared on refresh.
+	// moveAddress is the last move address tried, cleared on refresh.
 	// Refresh and the move never overlap, so it needs no lock.
 	moveAddress string
 	// advertisedHosts is the node's last advertised host list, as written, and
