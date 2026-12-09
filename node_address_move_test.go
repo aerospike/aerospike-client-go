@@ -1237,6 +1237,16 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 		gg.Entry("in resolver order when the remembered one no longer resolves", "10.0.0.9", []string{"10.0.0.1", "10.0.0.2"}, []string{"10.0.0.1", "10.0.0.2"}),
 		gg.Entry("matching an IPv6 address written another way", "2001:db8::0:1", []string{"2001:db8::2", "2001:db8::1"}, []string{"2001:db8::1", "2001:db8::2"}),
 	)
+
+	gg.It("remembers the last valid address under the hostname exactly as written", func() {
+		cluster := &Cluster{}
+		cluster.rememberValidAddress(&nodeValidator{failoverHostname: "peer.example", connectHost: NewHost("10.0.0.2", 3000)})
+		aliases := []*Host{NewHost("10.0.0.1", 3000), NewHost("10.0.0.2", 3000)}
+
+		gm.Expect(cluster.lastValidAddressFirst(aliases, NewHost("peer.example", 3000))[0].Name).To(gm.Equal("10.0.0.2"))
+		gm.Expect(cluster.lastValidAddressFirst(aliases, NewHost("PEER.example", 3000))[0].Name).To(gm.Equal("10.0.0.1"), "another letter case is another hostname")
+		gm.Expect(cluster.lastValidAddressFirst(aliases, NewHost("peer.example", 3001))[0].Name).To(gm.Equal("10.0.0.1"), "another port is another host")
+	})
 })
 
 // thirdAddress returns a local address other than first and second that can

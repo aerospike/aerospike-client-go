@@ -686,13 +686,13 @@ func (clstr *Cluster) rememberValidAddress(nv *nodeValidator) {
 	if clstr.validAddresses == nil {
 		clstr.validAddresses = make(map[hostAndPort]netip.Addr)
 	}
-	clstr.validAddresses[socketKey(NewHost(nv.failoverHostname, nv.connectHost.Port))] = socketIP(address)
+	clstr.validAddresses[hostAndPort{host: nv.failoverHostname, port: nv.connectHost.Port}] = socketIP(address)
 }
 
 // lastValidAddressFirst moves the address host last joined a node on to the
 // front of aliases, keeping the resolver order of the rest.
 func (clstr *Cluster) lastValidAddressFirst(aliases []*Host, host *Host) []*Host {
-	last, exists := clstr.validAddresses[socketKey(host)]
+	last, exists := clstr.validAddresses[hostAndPort{host: host.Name, port: host.Port}]
 	if !exists {
 		return aliases
 	}
