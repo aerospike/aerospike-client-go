@@ -122,14 +122,14 @@ func sameAddress(h1, h2 *Host) bool {
 }
 
 // sameSocket reports whether both hosts are one socket: the same port and the
-// same name as in sameHostName.
+// same address as in sameAddressValue.
 func sameSocket(h1, h2 *Host) bool {
-	return h1.Port == h2.Port && sameHostName(h1.Name, h2.Name)
+	return h1.Port == h2.Port && sameAddressValue(h1.Name, h2.Name)
 }
 
-// sameHostName reports whether both names are the same IP in any text form,
+// sameAddressValue reports whether both names are the same IP in any text form,
 // ignoring an IPv6 zone, or the same hostname in any letter case.
-func sameHostName(name1, name2 string) bool {
+func sameAddressValue(name1, name2 string) bool {
 	ip1, err1 := netip.ParseAddr(name1)
 	ip2, err2 := netip.ParseAddr(name2)
 	if err1 == nil && err2 == nil {

@@ -18,7 +18,6 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
-	"net"
 	"net/netip"
 	"runtime/debug"
 	"slices"
@@ -918,14 +917,14 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 func nextMoveAddress(addresses []string, last, current string) string {
 	start := 0
 	for i, address := range addresses {
-		if sameHostName(address, last) {
+		if sameAddressValue(address, last) {
 			start = i + 1
 			break
 		}
 	}
 	for i := range addresses {
 		address := addresses[(start+i)%len(addresses)]
-		if !sameHostName(address, current) {
+		if !sameAddressValue(address, current) {
 			return address
 		}
 	}
@@ -1093,7 +1092,7 @@ func (seed seedTarget) String() string {
 func discoverSeedIPs(seeds []*Host) []seedTarget {
 	var res []seedTarget
 	for _, seed := range seeds {
-		if net.ParseIP(seed.Name) != nil {
+		if _, err := netip.ParseAddr(seed.Name); err == nil {
 			host := *seed
 			res = append(res, seedTarget{host: &host})
 			continue

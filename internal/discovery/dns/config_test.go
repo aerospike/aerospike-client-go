@@ -104,6 +104,8 @@ func TestParseServerAcceptsIPLiterals(t *testing.T) {
 	assertDial("2001:db8::1", "[2001:db8::1]:53")
 	assertDial("[2001:db8::2]:5353", "[2001:db8::2]:5353")
 	assertDial("[::1]", "[::1]:53")
+	assertDial("fe80::1%en0", "[fe80::1%en0]:53")
+	assertDial("[fe80::1%en0]:5353", "[fe80::1%en0]:5353")
 }
 
 func TestParseServerRejectsHostnamesAndBadPorts(t *testing.T) {
