@@ -101,9 +101,8 @@ type peer struct {
 	validated   *nodeValidator
 	// translated holds the hosts the address translator changed from what the server advertised.
 	translated map[*Host]bool
-	// advertised is the host list as the server wrote it, brackets included,
-	// and defaultPort the port of its hosts written without one. Nil unless
-	// the translator observes view changes.
+	// advertised is the peer's host list as written, and defaultPort its
+	// default port. Nil when no translator observes view changes.
 	advertised  []byte
 	defaultPort int
 }

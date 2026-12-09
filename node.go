@@ -58,10 +58,9 @@ type Node struct {
 	// moveAddress is the last failoverHostname address tried, cleared on refresh.
 	// Refresh and the move never overlap, so it needs no lock.
 	moveAddress string
-	// advertisedHosts is the host list the server last advertised for this
-	// node, as written, and advertisedDefaultPort the port of its hosts written
-	// without one. Nil before it is first recorded. Only accessed within
-	// cluster tend goroutine.
+	// advertisedHosts is the node's last advertised host list, as written, and
+	// advertisedDefaultPort its default port. Nil until first seen. Tend
+	// goroutine only.
 	advertisedHosts       []byte
 	advertisedDefaultPort int
 	// dialedHost is the address the node answered on when it was validated.

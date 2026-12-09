@@ -73,28 +73,24 @@ type Endpoint struct {
 // returned port outside 1-65535. ClientPolicy.TranslationOnMiss decides what
 // happens on a miss.
 //
-// Every translator embeds AddressTranslatorDefaults, which supplies the
-// optional methods. A translator overrides only the ones it needs.
+// A translator embeds AddressTranslatorDefaults and overrides only the
+// optional methods it needs.
 type AddressTranslator interface {
 	Translate(advertised Endpoint) (translated Host, ok bool)
 
-	// OnClusterViewChanged lets a translator invalidate cached state. Optional;
-	// the default does nothing.
+	// OnClusterViewChanged is optional. Use it to drop cached mappings.
 	ClusterViewChangeObserver
 
-	// Close releases the translator's resources. The client calls it once, after
-	// its last call to the translator has returned: when the client closes, when
-	// client creation fails, or when the client rejects the configuration file
-	// that named the translator. In the last case the translator was never used
-	// and the client keeps running. An error or panic is logged. Optional; the
-	// default does nothing.
+	// Close is optional. The client calls it once, after its last call to the
+	// translator: on client close, on a failed client creation, or when it
+	// rejects the configuration file naming the translator. Errors and panics
+	// are logged.
 	io.Closer
 
 	mustEmbedAddressTranslatorDefaults()
 }
 
 // AddressTranslatorDefaults supplies the optional AddressTranslator methods.
-// Every AddressTranslator embeds it.
 type AddressTranslatorDefaults struct{}
 
 // OnClusterViewChanged does nothing.
@@ -122,8 +118,8 @@ func closeAddressTranslator(translator AddressTranslator) {
 	closeDiscoveryPlugin(translator, "Address translator "+translatorDisplayName(translator))
 }
 
-// isBuiltInTranslator is true for the translators the client ships. They do not
-// observe view changes, so the client skips view tracking for them.
+// isBuiltInTranslator reports whether translator ships with the client. Built-in
+// translators skip view tracking.
 func isBuiltInTranslator(translator AddressTranslator) bool {
 	switch translator.(type) {
 	case staticMapAddressTranslator, portMapAddressTranslator, passThroughAddressTranslator:

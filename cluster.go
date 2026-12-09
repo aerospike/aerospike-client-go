@@ -50,8 +50,7 @@ type Cluster struct {
 	// Only accessed within cluster tend goroutine.
 	nodesMap sm.Map[string, *Node]
 
-	// Active nodes in cluster. Only addNodes and removeNodes write it, and
-	// they mark the view changed.
+	// Active nodes. Only addNodes and removeNodes write it.
 	nodes     iatomic.SyncVal[[]*Node]
 	stats     map[string]*nodeStats //host => stats
 	statsLock sync.Mutex
@@ -67,8 +66,8 @@ type Cluster struct {
 	infoPolicy          InfoPolicy
 	connectionThreshold iatomic.Int // number of parallel opening connections
 
-	// Address translation, fixed at construction. The observer is the
-	// translator unless it is one the client ships, else nil.
+	// Address translation, fixed at construction. The observer is nil for a
+	// built-in translator.
 	// translationMisses is set only when the user supplied AddressTranslator.
 	addressTranslator  AddressTranslator
 	translatorName     string
@@ -79,17 +78,15 @@ type Cluster struct {
 	// Periodic seed refresh, fixed at construction.
 	seedRefresher *seedRefresher
 
-	// viewChangeCount is the last count reported to the view change observer.
-	// Only accessed within cluster tend goroutine.
+	// viewChangeCount is the last count passed to the observer. Tend goroutine
+	// only.
 	viewChangeCount int64
 
-	// viewChanged is set when the node list or an advertised address changes,
-	// and cleared by the next notification. Seed goroutines can set it after
-	// their tend.
+	// viewChanged marks a view change not yet reported.
 	viewChanged iatomic.Bool
 
-	// initViewDone is set once NewCluster returns the starting view. Only
-	// changes after it are reported.
+	// initViewDone is set when NewCluster returns. Earlier changes are not
+	// reported.
 	initViewDone iatomic.Bool
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
@@ -326,7 +323,7 @@ func (clstr *Cluster) clusterBoss() {
 		tendInterval = 10 * time.Millisecond
 	}
 
-	// Startup tends can outlive client construction, and tends must not overlap.
+	// Tends must not overlap, and startup tends can outlive NewCluster.
 	select {
 	case <-clstr.initTendsDone:
 	case <-clstr.tendChannel:
@@ -737,15 +734,14 @@ func (clstr *Cluster) trackAdvertisedHosts(candidates []*peer) {
 			}
 			clstr.viewChanged.Set(true)
 		}
-		// The candidate's list points into this tend's peers reply.
+		// Clone: the candidate's list points into this tend's reply.
 		node.advertisedHosts = bytes.Clone(candidate.advertised)
 		node.advertisedDefaultPort = candidate.defaultPort
 	}
 }
 
-// sameAdvertisedHosts reports whether two bracketed host lists, as the server
-// wrote them, name the same addresses and ports in the same order. A host
-// without a port has its list's default port.
+// sameAdvertisedHosts reports whether two bracketed host lists name the same
+// addresses and ports in order. A host without a port takes its list's default.
 func sameAdvertisedHosts(left []byte, leftDefaultPort int, right []byte, rightDefaultPort int) bool {
 	left, right = left[1:len(left)-1], right[1:len(right)-1]
 	for len(left) > 0 && len(right) > 0 {
@@ -769,8 +765,8 @@ func nextAdvertisedHost(hosts []byte) (host, rest []byte) {
 	return hosts, nil
 }
 
-// splitAdvertisedHost returns the address and port of one advertised host. A
-// host without a port has defaultPort. ParseHost already rejected a bad port.
+// splitAdvertisedHost returns a host's address and port, or defaultPort when
+// none is written. ParseHost has already validated the port.
 func splitAdvertisedHost(host []byte, defaultPort int) ([]byte, int) {
 	address, portText, hasPort := splitHost(host)
 	if !hasPort {
@@ -783,9 +779,8 @@ func splitAdvertisedHost(host []byte, defaultPort int) ([]byte, int) {
 	return address, port
 }
 
-// notifyClusterViewChanged tells the translator's observer when the node list
-// or an advertised address changed since the previous notification. Changes
-// before the client is returned are not reported.
+// notifyClusterViewChanged reports a pending view change to the observer, once
+// the client has been returned.
 func (clstr *Cluster) notifyClusterViewChanged() {
 	if clstr.viewChangeObserver == nil || !clstr.viewChanged.CompareAndToggle(true) || !clstr.initViewDone.Get() {
 		return

@@ -253,8 +253,8 @@ func (p *peerListParser) ParseHost(host string) (*Host, Error) {
 	return parsed, nil
 }
 
-// splitHost splits one host of a peers list into its address, brackets
-// removed, and the text of its port, if it has one.
+// splitHost splits a peers-list host into its address, without brackets, and
+// its port text, if any.
 func splitHost[T string | []byte](host T) (address, port T, hasPort bool) {
 	portSeparator, bracketEnd := -1, -1
 	for i := 0; i < len(host); i++ {

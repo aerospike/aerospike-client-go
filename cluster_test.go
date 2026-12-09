@@ -180,8 +180,8 @@ func (translator *nodeNameViewTranslator) OnClusterViewChanged(int64) {
 	translator.notifications.Add(1)
 }
 
-// viewRecorder sends every advertised address of a node to that node's server,
-// and records each view change with the view the client has at that moment.
+// viewRecorder routes each node's addresses to its server and records every
+// view change with the client's view at that moment.
 type viewRecorder struct {
 	AddressTranslatorDefaults
 	cluster atomic.Pointer[Cluster]
@@ -244,9 +244,8 @@ func clusterView(cluster *Cluster) map[string]string {
 	return view
 }
 
-// viewCluster runs stub nodes on ip whose peers lists advertise every other
-// node at its address in advertised. Its recorder routes each node's
-// advertised addresses to that node's server.
+// viewCluster runs stub nodes that advertise each other at the addresses in
+// advertised.
 type viewCluster struct {
 	ip          net.IP
 	recorder    *viewRecorder
@@ -283,8 +282,7 @@ func (vc *viewCluster) startOn(port int, nodeName, advertised string) *stubNodeS
 	return server
 }
 
-// publish gives every node a new peers generation that lists every other
-// advertised node.
+// publish gives every node a new peers generation listing the others.
 func (vc *viewCluster) publish() {
 	vc.generation++
 	names := slices.Sorted(maps.Keys(vc.advertised))
@@ -300,8 +298,8 @@ func (vc *viewCluster) publish() {
 	}
 }
 
-// open connects a client seeded with the named nodes. With a nil policy the
-// client tends only when the spec calls tend.
+// open connects a client to the named seeds. A nil policy tends only on
+// demand.
 func (vc *viewCluster) open(policy *ClientPolicy, seeds ...string) *Client {
 	if policy == nil {
 		policy = NewClientPolicy()
@@ -530,8 +528,7 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		const viewNameC, viewNameD = "BB9C000000000001", "BB9D000000000001"
 		loopback := net.ParseIP("127.0.0.1")
 
-		// expectRecorded tends twice, so a change is reported and nothing more
-		// follows, then checks everything recorded so far.
+		// expectRecorded tends twice and checks everything recorded so far.
 		expectRecorded := func(vc *viewCluster, recorded ...recordedView) {
 			tendTwice(vc.client)
 			if len(recorded) == 0 {

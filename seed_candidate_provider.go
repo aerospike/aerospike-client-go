@@ -36,8 +36,8 @@ type SeedCandidateContext struct {
 // SeedCandidateProvider supplies bootstrap and re-seed hosts. It does not
 // define cluster membership. Nodes come from the server's peers lists.
 //
-// Every provider embeds SeedCandidateProviderDefaults, which supplies the
-// optional methods. A provider overrides only the ones it needs.
+// A provider embeds SeedCandidateProviderDefaults and overrides only the
+// optional methods it needs.
 type SeedCandidateProvider interface {
 	// RefreshSeedCandidates returns seed candidates in preference order.
 	// An empty list is valid, not an error. A nil host, an empty name or a
@@ -54,19 +54,17 @@ type SeedCandidateProvider interface {
 	// DiscoveryExecutionTend. Optional; the default is false.
 	SupportsDeadline() bool
 
-	// Close releases the provider's resources. The client calls it once, after
-	// its last call to the provider has returned: when the client closes, when
-	// client creation fails, or when the client rejects the configuration file
-	// that named the provider. In the last case the provider was never used and
-	// the client keeps running. An error or panic is logged. Optional; the
-	// default does nothing.
+	// Close is optional. The client calls it once, after its last call to the
+	// provider: on client close, on a failed client creation, or when it
+	// rejects the configuration file naming the provider. Errors and panics
+	// are logged.
 	io.Closer
 
 	mustEmbedSeedCandidateProviderDefaults()
 }
 
 // SeedCandidateProviderDefaults supplies the optional SeedCandidateProvider
-// methods. Every SeedCandidateProvider embeds it.
+// methods.
 type SeedCandidateProviderDefaults struct{}
 
 // SupportsDeadline returns false.

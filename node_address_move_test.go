@@ -1354,8 +1354,7 @@ func (server *stubNodeServer) answerClusterNameInTurn(names ...string) {
 	server.mu.Unlock()
 }
 
-// delayAnswers makes the next connections wait delays in order before they
-// answer, a slow node on those connections.
+// delayAnswers delays the first answer of the next connections, in order.
 func (server *stubNodeServer) delayAnswers(delays ...time.Duration) {
 	server.mu.Lock()
 	server.answerDelays = delays
