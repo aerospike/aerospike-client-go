@@ -15,6 +15,7 @@
 package aerospike
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
 	"net"
@@ -49,7 +50,8 @@ type Cluster struct {
 	// Only accessed within cluster tend goroutine.
 	nodesMap sm.Map[string, *Node]
 
-	// Active nodes in cluster.
+	// Active nodes in cluster. Only addNodes and removeNodes write it, and
+	// they mark the view changed.
 	nodes     iatomic.SyncVal[[]*Node]
 	stats     map[string]*nodeStats //host => stats
 	statsLock sync.Mutex
@@ -77,11 +79,18 @@ type Cluster struct {
 	// Periodic seed refresh, fixed at construction.
 	seedRefresher *seedRefresher
 
-	// Cluster view snapshot for change notification.
+	// viewChangeCount is the last count reported to the view change observer.
 	// Only accessed within cluster tend goroutine.
-	viewChangeCount   int64
-	lastClusterView   map[string]clusterViewEntry
-	advertisedChanged bool
+	viewChangeCount int64
+
+	// viewChanged is set when the node list or an advertised address changes,
+	// and cleared by the next notification. Seed goroutines can set it after
+	// their tend.
+	viewChanged iatomic.Bool
+
+	// initViewDone is set once NewCluster returns the starting view. Only
+	// changes after it are reported.
+	initViewDone iatomic.Bool
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
 	totalTimeoutExceededCount iatomic.Int // number of times the commands on this cluster were exceeded the specified total timeout
@@ -94,11 +103,10 @@ type Cluster struct {
 	closed      iatomic.Bool
 	tendCount   int
 
-	// constructionTendDone closes when the tend goroutine that
-	// waitTillStabilized started has returned. The translator closes only
-	// after that tend, its one caller that Close does not wait for.
-	constructionTendDone chan struct{}
-	translatorClosed     iatomic.Bool
+	// initTendsDone closes when the startup tends end. Periodic tending and
+	// the release in Close wait for it.
+	initTendsDone    chan struct{}
+	translatorClosed iatomic.Bool
 
 	supportsPartitionQuery iatomic.Bool // whether all nodes in the cluster support query by partition.
 
@@ -157,7 +165,7 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 			closeSeedProvider(loadedPolicy.SeedProvider)
 		}
 		if newCluster != nil {
-			newCluster.closeTranslatorWhenUnused()
+			newCluster.afterStartupTends(newCluster.closeTranslator)
 		} else {
 			closeAddressTranslator(loadedPolicy.AddressTranslator)
 		}
@@ -242,6 +250,7 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 
 	// try to seed connections for first use
 	err := newCluster.waitTillStabilized()
+	newCluster.initViewDone.Set(true)
 
 	// apply policy rules
 	if loadedPolicy.FailIfNotConnected && !newCluster.IsConnected() {
@@ -267,37 +276,22 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 	return newCluster, err
 }
 
-// closeTranslatorWhenUnused closes the translator now, or, while the
-// construction tend is still running, as soon as it returns. It never waits.
-func (clstr *Cluster) closeTranslatorWhenUnused() {
-	constructionTendDone := clstr.constructionTendDone
-	if constructionTendDone == nil {
-		clstr.closeTranslator()
+// afterStartupTends runs release now, or once the startup tends end.
+// It never blocks: Close runs inside NewCluster while they still tend.
+func (clstr *Cluster) afterStartupTends(release func()) {
+	initTendsDone := clstr.initTendsDone
+	if initTendsDone == nil {
+		release()
 		return
 	}
 	select {
-	case <-constructionTendDone:
-		clstr.closeTranslator()
+	case <-initTendsDone:
+		release()
 	default:
 		go func() {
-			<-constructionTendDone
-			clstr.closeTranslator()
+			<-initTendsDone
+			release()
 		}()
-	}
-}
-
-// constructing reports whether the tend goroutine started by client
-// construction is still running.
-func (clstr *Cluster) constructing() bool {
-	constructionTendDone := clstr.constructionTendDone
-	if constructionTendDone == nil {
-		return false
-	}
-	select {
-	case <-constructionTendDone:
-		return false
-	default:
-		return true
 	}
 }
 
@@ -330,6 +324,12 @@ func (clstr *Cluster) clusterBoss() {
 	tendInterval := clstr.clientPolicy.Load().TendInterval
 	if tendInterval <= 10*time.Millisecond {
 		tendInterval = 10 * time.Millisecond
+	}
+
+	// Startup tends can outlive client construction, and tends must not overlap.
+	select {
+	case <-clstr.initTendsDone:
+	case <-clstr.tendChannel:
 	}
 
 Loop:
@@ -731,47 +731,66 @@ func (clstr *Cluster) trackAdvertisedHosts(candidates []*peer) {
 		if node == nil {
 			continue
 		}
-		if node.advertisedHosts != nil && !slices.Equal(node.advertisedHosts, candidate.advertised) {
-			clstr.advertisedChanged = true
+		if node.advertisedHosts != nil {
+			if sameAdvertisedHosts(node.advertisedHosts, node.advertisedDefaultPort, candidate.advertised, candidate.defaultPort) {
+				continue
+			}
+			clstr.viewChanged.Set(true)
 		}
-		node.advertisedHosts = candidate.advertised
+		// The candidate's list points into this tend's peers reply.
+		node.advertisedHosts = bytes.Clone(candidate.advertised)
+		node.advertisedDefaultPort = candidate.defaultPort
 	}
 }
 
-// clusterViewEntry is one node of the view reported to the translator's
-// observer. A node replaced by a new one counts as a change even when its
-// address is the same.
-type clusterViewEntry struct {
-	node *Node
-	host Host
+// sameAdvertisedHosts reports whether two bracketed host lists, as the server
+// wrote them, name the same addresses and ports in the same order. A host
+// without a port has its list's default port.
+func sameAdvertisedHosts(left []byte, leftDefaultPort int, right []byte, rightDefaultPort int) bool {
+	left, right = left[1:len(left)-1], right[1:len(right)-1]
+	for len(left) > 0 && len(right) > 0 {
+		var leftHost, rightHost []byte
+		leftHost, left = nextAdvertisedHost(left)
+		rightHost, right = nextAdvertisedHost(right)
+		leftAddress, leftPort := splitAdvertisedHost(leftHost, leftDefaultPort)
+		rightAddress, rightPort := splitAdvertisedHost(rightHost, rightDefaultPort)
+		if leftPort != rightPort || !bytes.Equal(leftAddress, rightAddress) {
+			return false
+		}
+	}
+	return len(left) == 0 && len(right) == 0
 }
 
-// notifyClusterViewChanged tells the translator's observer when the node set,
-// any node address, or any advertised address changed since the previous tend.
-// The view the client has when construction ends is not reported.
+// nextAdvertisedHost splits the first host off a comma-separated host list.
+func nextAdvertisedHost(hosts []byte) (host, rest []byte) {
+	if comma := bytes.IndexByte(hosts, ','); comma >= 0 {
+		return hosts[:comma], hosts[comma+1:]
+	}
+	return hosts, nil
+}
+
+// splitAdvertisedHost returns the address and port of one advertised host. A
+// host without a port has defaultPort. ParseHost already rejected a bad port.
+func splitAdvertisedHost(host []byte, defaultPort int) ([]byte, int) {
+	address, portText, hasPort := splitHost(host)
+	if !hasPort {
+		return address, defaultPort
+	}
+	port := 0
+	for _, digit := range portText {
+		port = port*10 + int(digit-'0')
+	}
+	return address, port
+}
+
+// notifyClusterViewChanged tells the translator's observer when the node list
+// or an advertised address changed since the previous notification. Changes
+// before the client is returned are not reported.
 func (clstr *Cluster) notifyClusterViewChanged() {
-	if clstr.viewChangeObserver == nil {
+	if clstr.viewChangeObserver == nil || !clstr.viewChanged.CompareAndToggle(true) || !clstr.initViewDone.Get() {
 		return
 	}
 
-	advertisedChanged := clstr.advertisedChanged
-	clstr.advertisedChanged = false
-
-	liveNodes := clstr.GetNodes()
-	currentView := make(map[string]clusterViewEntry, len(liveNodes))
-	for _, liveNode := range liveNodes {
-		currentView[liveNode.name] = clusterViewEntry{node: liveNode, host: *liveNode.host}
-	}
-
-	if clstr.lastClusterView == nil || clstr.constructing() {
-		clstr.lastClusterView = currentView
-		return
-	}
-	if !advertisedChanged && maps.Equal(clstr.lastClusterView, currentView) {
-		return
-	}
-
-	clstr.lastClusterView = currentView
 	clstr.viewChangeCount++
 
 	defer func() {
@@ -832,6 +851,7 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 
 	replacement := clstr.createNode(&nv)
 	replacement.advertisedHosts = node.advertisedHosts
+	replacement.advertisedDefaultPort = node.advertisedDefaultPort
 	peers.addNode(node.name, replacement)
 	partMap.InitDoVal(clstr.getPartitions().clone, func(partitions partitionMap) {
 		replacement.refreshPartitions(peers, partitions, true)
@@ -937,12 +957,12 @@ func (clstr *Cluster) waitTillStabilized() Error {
 
 	doneCh := make(chan Error, 10)
 
-	constructionTendDone := make(chan struct{})
-	clstr.constructionTendDone = constructionTendDone
+	initTendsDone := make(chan struct{})
+	clstr.initTendsDone = initTendsDone
 
 	// will run until the cluster is stabilized
 	go func() {
-		defer close(constructionTendDone)
+		defer close(initTendsDone)
 
 		var err Error
 		for !clstr.closed.Get() {
@@ -1243,6 +1263,7 @@ func (clstr *Cluster) addNodes(nodesToAdd map[string]*Node) {
 	// update features for all nodes
 	defer clstr.updateClusterFeatures()
 
+	var changed bool
 	clstr.nodes.Update(func(nodes []*Node) ([]*Node, error) {
 		if clientPolicy := clstr.clientPolicy.Load(); clientPolicy != nil && clientPolicy.SeedOnlyCluster && clstr.GetSeedCount() == len(nodes) {
 			// Don't add new nodes.
@@ -1253,6 +1274,7 @@ func (clstr *Cluster) addNodes(nodesToAdd map[string]*Node) {
 			if node != nil && !clstr.findNodeName(nodes, node.name) {
 				logger.Logger.Debug("Adding node %s (%s) to the cluster.", node.name, node.host.String())
 				nodes = append(nodes, node)
+				changed = true
 			}
 		}
 
@@ -1271,6 +1293,9 @@ func (clstr *Cluster) addNodes(nodesToAdd map[string]*Node) {
 
 		return nodes, nil
 	})
+	if changed && clstr.viewChangeObserver != nil {
+		clstr.viewChanged.Set(true)
+	}
 }
 
 func (clstr *Cluster) removeNodes(nodesToRemove []*Node) {
@@ -1294,6 +1319,7 @@ func (clstr *Cluster) removeNodes(nodesToRemove []*Node) {
 	}
 
 	// Remove all nodes at once to avoid copying entire array multiple times.
+	var changed bool
 	clstr.nodes.Update(func(nodes []*Node) ([]*Node, error) {
 		nlist := make([]*Node, 0, len(nodes))
 		nlist = append(nlist, nodes...)
@@ -1312,8 +1338,12 @@ func (clstr *Cluster) removeNodes(nodesToRemove []*Node) {
 			}
 		}
 
+		changed = len(newNodes) < len(nodes)
 		return newNodes, nil
 	})
+	if changed && clstr.viewChangeObserver != nil {
+		clstr.viewChanged.Set(true)
+	}
 
 }
 
@@ -1415,11 +1445,13 @@ func (clstr *Cluster) Close() {
 		if clstr.seedRefresher != nil {
 			clstr.seedRefresher.close()
 		}
-		clstr.closeTranslatorWhenUnused()
-
-		// remove node references from the partition table
-		// to allow GC to work its magic. Leaks otherwise.
-		clstr.getPartitions().cleanup()
+		// A startup tend may still use the partition table and translator.
+		clstr.afterStartupTends(func() {
+			// remove node references from the partition table
+			// to allow GC to work its magic. Leaks otherwise.
+			clstr.getPartitions().cleanup()
+			clstr.closeTranslator()
+		})
 	}
 }
 

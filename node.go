@@ -59,9 +59,11 @@ type Node struct {
 	// Refresh and the move never overlap, so it needs no lock.
 	moveAddress string
 	// advertisedHosts is the host list the server last advertised for this
-	// node, before translation, or nil before it is first recorded. Only
-	// accessed within cluster tend goroutine.
-	advertisedHosts []string
+	// node, as written, and advertisedDefaultPort the port of its hosts written
+	// without one. Nil before it is first recorded. Only accessed within
+	// cluster tend goroutine.
+	advertisedHosts       []byte
+	advertisedDefaultPort int
 	// dialedHost is the address the node answered on when it was validated.
 	// It differs from host when load balancer detection replaced host.
 	dialedHost  *Host
