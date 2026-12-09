@@ -22,7 +22,9 @@ func NewPassThroughAddressTranslator() AddressTranslator {
 	return passThroughAddressTranslator{}
 }
 
-type passThroughAddressTranslator struct{}
+type passThroughAddressTranslator struct {
+	AddressTranslatorDefaults
+}
 
 // Translate implements the AddressTranslator interface.
 func (passThroughAddressTranslator) Translate(advertised Endpoint) (Host, bool) {

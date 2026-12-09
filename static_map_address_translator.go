@@ -25,6 +25,7 @@ func NewStaticMapAddressTranslator(addressMap map[string]string) AddressTranslat
 }
 
 type staticMapAddressTranslator struct {
+	AddressTranslatorDefaults
 	addressMap map[string]string
 }
 

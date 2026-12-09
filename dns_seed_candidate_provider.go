@@ -73,6 +73,7 @@ type DnsSeedCandidateProviderConfig struct {
 }
 
 type dnsSeedCandidateProvider struct {
+	SeedCandidateProviderDefaults
 	resolver   *dns.Resolver
 	tlsName    string
 	timeout    time.Duration

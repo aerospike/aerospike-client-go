@@ -250,16 +250,16 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 		}, "Address translator *aerospike.closeTrackingTranslator close failed: translator close failure"),
 	)
 
-	gg.It("never calls a provider or translator Close that has no error result", func() {
-		provider := &closeWithoutErrorSeedProvider{}
-		translator := &closeWithoutErrorTranslator{}
-		client, _ := buildClient(discoveryPluginPolicy(provider, translator), deadSeed)
-		gm.Expect(client).ToNot(gm.BeNil())
+	gg.It("logs no plugin close failure when a client without discovery plugins is rejected for its policy", func() {
+		logs := captureWarnLogs()
+		policy := discoveryPluginPolicy(nil, nil)
+		policy.MinConnectionsPerNode = policy.ConnectionQueueSize + 1
 
-		client.Close()
+		client, err := buildClient(policy, deadSeed)
 
-		gm.Consistently(func() int64 { return provider.closeCalls.Load() + translator.closeCalls.Load() },
-			"300ms", "20ms").Should(gm.BeZero())
+		gm.Expect(err).To(gm.MatchError(gm.ContainSubstring("minimum number of connections")))
+		gm.Expect(client).To(gm.BeNil())
+		gm.Expect(logs.linesNaming("close failed")).To(gm.BeEmpty())
 	})
 })
 
@@ -288,6 +288,7 @@ func closeFailureEntry(description string, build func() (SeedCandidateProvider, 
 // until release closes. Close fails with closeErr, or with a panic when
 // closePanics is set.
 type closeTrackingTranslator struct {
+	AddressTranslatorDefaults
 	release     chan struct{}
 	closeErr    error
 	closePanics bool
@@ -322,27 +323,14 @@ func (translator *closeTrackingTranslator) Close() error {
 	return translator.closeErr
 }
 
-// noHostsSeedProvider returns an empty list on every refresh and has no Close.
-type noHostsSeedProvider struct{}
+// noHostsSeedProvider returns an empty list on every refresh and keeps the
+// default Close.
+type noHostsSeedProvider struct {
+	SeedCandidateProviderDefaults
+}
 
 func (noHostsSeedProvider) RefreshSeedCandidates(*SeedCandidateContext) ([]*Host, error) {
 	return nil, nil
 }
 func (noHostsSeedProvider) NeedsPeriodicRefresh() bool { return true }
 func (noHostsSeedProvider) SupportsDeadline() bool     { return false }
-
-// closeWithoutErrorSeedProvider has a Close that does not satisfy io.Closer.
-type closeWithoutErrorSeedProvider struct {
-	noHostsSeedProvider
-	closeCalls atomic.Int64
-}
-
-func (provider *closeWithoutErrorSeedProvider) Close() { provider.closeCalls.Add(1) }
-
-// closeWithoutErrorTranslator has a Close that does not satisfy io.Closer.
-type closeWithoutErrorTranslator struct {
-	passThroughAddressTranslator
-	closeCalls atomic.Int64
-}
-
-func (translator *closeWithoutErrorTranslator) Close() { translator.closeCalls.Add(1) }

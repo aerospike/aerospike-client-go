@@ -108,6 +108,7 @@ type AwsEc2TagSeedCandidateProviderConfig struct {
 }
 
 type awsEc2TagSeedCandidateProvider struct {
+	SeedCandidateProviderDefaults
 	client *aws.Client
 }
 
@@ -157,11 +158,6 @@ func (provider *awsEc2TagSeedCandidateProvider) RefreshSeedCandidates(seedContex
 // NeedsPeriodicRefresh implements the SeedCandidateProvider interface.
 func (*awsEc2TagSeedCandidateProvider) NeedsPeriodicRefresh() bool {
 	return true
-}
-
-// SupportsDeadline implements the SeedCandidateProvider interface.
-func (*awsEc2TagSeedCandidateProvider) SupportsDeadline() bool {
-	return false
 }
 
 func (provider *awsEc2TagSeedCandidateProvider) String() string {

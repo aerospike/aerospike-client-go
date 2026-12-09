@@ -71,36 +71,65 @@ type Endpoint struct {
 // Translate runs on the tend goroutine once per advertised address and must be
 // in-memory only: no locks, no I/O. Returning ok false is a miss, and so is a
 // returned port outside 1-65535. ClientPolicy.TranslationOnMiss decides what
-// happens on a miss. A translator may additionally implement
-// ClusterViewChangeObserver.
+// happens on a miss.
 //
-// A translator that holds resources implements io.Closer. The client calls Close
-// once, after its last call to the translator has returned. That happens when the
-// client closes, when client creation fails, or when the client rejects the
-// configuration file that named the translator. In the last case the translator was
-// never used and the client keeps running. An error or panic from Close is
-// logged. A Close without an error result is never called; declare
-// var _ io.Closer = (*myTranslator)(nil) so the build checks the signature.
+// Every translator embeds AddressTranslatorDefaults, which supplies the
+// optional methods. A translator overrides only the ones it needs.
 type AddressTranslator interface {
 	Translate(advertised Endpoint) (translated Host, ok bool)
+
+	// OnClusterViewChanged lets a translator invalidate cached state. Optional;
+	// the default does nothing.
+	ClusterViewChangeObserver
+
+	// Close releases the translator's resources. The client calls it once, after
+	// its last call to the translator has returned: when the client closes, when
+	// client creation fails, or when the client rejects the configuration file
+	// that named the translator. In the last case the translator was never used
+	// and the client keeps running. An error or panic is logged. Optional; the
+	// default does nothing.
+	io.Closer
+
+	mustEmbedAddressTranslatorDefaults()
 }
 
-// ClusterViewChangeObserver is an optional interface for AddressTranslator
-// implementations to invalidate cached state when the cluster view changes.
+// AddressTranslatorDefaults supplies the optional AddressTranslator methods.
+// Every AddressTranslator embeds it.
+type AddressTranslatorDefaults struct{}
+
+// OnClusterViewChanged does nothing.
+func (AddressTranslatorDefaults) OnClusterViewChanged(int64) {}
+
+// Close does nothing.
+func (AddressTranslatorDefaults) Close() error { return nil }
+
+func (AddressTranslatorDefaults) mustEmbedAddressTranslatorDefaults() {}
+
+// ClusterViewChangeObserver is notified when the cluster view changes.
 //
 // OnClusterViewChanged runs on the tend goroutine whenever the node set or an
 // advertised address changes, incrementing viewChange by 1. It must not block or
-// perform I/O. Declare var _ aerospike.ClusterViewChangeObserver =
-// (*myTranslator)(nil) so the build checks the method.
+// perform I/O.
 type ClusterViewChangeObserver interface {
 	OnClusterViewChanged(viewChange int64)
 }
 
-// closeAddressTranslator closes a translator that implements io.Closer.
+// closeAddressTranslator closes the translator.
 func closeAddressTranslator(translator AddressTranslator) {
-	if closer, isCloser := translator.(io.Closer); isCloser {
-		closeDiscoveryPlugin(closer, "Address translator "+translatorDisplayName(translator))
+	if translator == nil {
+		return
 	}
+	closeDiscoveryPlugin(translator, "Address translator "+translatorDisplayName(translator))
+}
+
+// isBuiltInTranslator is true for the translators the client ships. They do not
+// observe view changes, so the client skips view tracking for them.
+func isBuiltInTranslator(translator AddressTranslator) bool {
+	switch translator.(type) {
+	case staticMapAddressTranslator, portMapAddressTranslator, passThroughAddressTranslator:
+		return true
+	}
+	return false
 }
 
 // translatorDisplayName names a translator in logs and errors.

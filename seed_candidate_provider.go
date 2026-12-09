@@ -14,6 +14,8 @@
 
 package aerospike
 
+import "io"
+
 // SeedCandidateContext describes one seed refresh call to a
 // SeedCandidateProvider.
 type SeedCandidateContext struct {
@@ -34,13 +36,8 @@ type SeedCandidateContext struct {
 // SeedCandidateProvider supplies bootstrap and re-seed hosts. It does not
 // define cluster membership. Nodes come from the server's peers lists.
 //
-// A provider that holds resources implements io.Closer. The client calls Close
-// once, after its last call to the provider has returned. That happens when the
-// client closes, when client creation fails, or when the client rejects the
-// configuration file that named the provider. In the last case the provider was
-// never used and the client keeps running. An error or panic from Close is
-// logged. A Close without an error result is never called; declare
-// var _ io.Closer = (*myProvider)(nil) so the build checks the signature.
+// Every provider embeds SeedCandidateProviderDefaults, which supplies the
+// optional methods. A provider overrides only the ones it needs.
 type SeedCandidateProvider interface {
 	// RefreshSeedCandidates returns seed candidates in preference order.
 	// An empty list is valid, not an error. A nil host, an empty name or a
@@ -54,6 +51,28 @@ type SeedCandidateProvider interface {
 
 	// SupportsDeadline is true when RefreshSeedCandidates bounds its own run
 	// time to ClientPolicy.DiscoveryTendRefreshDeadline. Required for
-	// DiscoveryExecutionTend.
+	// DiscoveryExecutionTend. Optional; the default is false.
 	SupportsDeadline() bool
+
+	// Close releases the provider's resources. The client calls it once, after
+	// its last call to the provider has returned: when the client closes, when
+	// client creation fails, or when the client rejects the configuration file
+	// that named the provider. In the last case the provider was never used and
+	// the client keeps running. An error or panic is logged. Optional; the
+	// default does nothing.
+	io.Closer
+
+	mustEmbedSeedCandidateProviderDefaults()
 }
+
+// SeedCandidateProviderDefaults supplies the optional SeedCandidateProvider
+// methods. Every SeedCandidateProvider embeds it.
+type SeedCandidateProviderDefaults struct{}
+
+// SupportsDeadline returns false.
+func (SeedCandidateProviderDefaults) SupportsDeadline() bool { return false }
+
+// Close does nothing.
+func (SeedCandidateProviderDefaults) Close() error { return nil }
+
+func (SeedCandidateProviderDefaults) mustEmbedSeedCandidateProviderDefaults() {}

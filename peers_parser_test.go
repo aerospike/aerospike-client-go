@@ -217,6 +217,7 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", gg.Label("discovery"), fun
 })
 
 type recordingAddressTranslator struct {
+	AddressTranslatorDefaults
 	endpoints []Endpoint
 }
 

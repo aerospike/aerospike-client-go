@@ -161,7 +161,9 @@ type l2Node struct {
 }
 
 // l2EmptyTranslator maps no address.
-type l2EmptyTranslator struct{}
+type l2EmptyTranslator struct {
+	as.AddressTranslatorDefaults
+}
 
 func (l2EmptyTranslator) Translate(as.Endpoint) (as.Host, bool) {
 	return as.Host{}, false
@@ -169,6 +171,7 @@ func (l2EmptyTranslator) Translate(as.Endpoint) (as.Host, bool) {
 
 // l2NodeOnlyTranslator keeps the advertised address of one node and maps no other.
 type l2NodeOnlyTranslator struct {
+	as.AddressTranslatorDefaults
 	nodeName string
 }
 

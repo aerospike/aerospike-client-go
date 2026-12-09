@@ -120,6 +120,7 @@ type conformanceRunner struct {
 }
 
 type conformanceSeedScript struct {
+	SeedCandidateProviderDefaults
 	results [][]*Host
 	next    int
 }

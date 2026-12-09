@@ -180,6 +180,7 @@ func (panickingViewObserver) OnClusterViewChanged(int64) {
 // nodeNameViewTranslator sends every advertised address of a node to that
 // node's fake server, and counts view change notifications.
 type nodeNameViewTranslator struct {
+	AddressTranslatorDefaults
 	servers       map[string]*Host
 	notifications atomic.Int64
 }
@@ -211,6 +212,24 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		cluster.nodes.Set(nodes)
 		return cluster
 	}
+
+	gg.It("tracks cluster view changes for a custom translator, not for a built-in one", func() {
+		observerFor := func(translator AddressTranslator) ClusterViewChangeObserver {
+			cluster := &Cluster{}
+			cluster.setAddressTranslator(&ClientPolicy{AddressTranslator: translator})
+			return cluster.viewChangeObserver
+		}
+		portMap, err := NewPortMapAddressTranslator(map[string]string{})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+
+		gm.Expect(observerFor(nil)).To(gm.BeNil())
+		gm.Expect(observerFor(NewStaticMapAddressTranslator(nil))).To(gm.BeNil())
+		gm.Expect(observerFor(NewPassThroughAddressTranslator())).To(gm.BeNil())
+		gm.Expect(observerFor(portMap)).To(gm.BeNil())
+
+		defaultsOnly := fixedAddressTranslator{}
+		gm.Expect(observerFor(defaultsOnly)).To(gm.Equal(defaultsOnly))
+	})
 
 	gg.It("skips the initial view and fires once per later change", func() {
 		observer := &countingViewObserver{}

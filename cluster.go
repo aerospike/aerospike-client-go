@@ -66,7 +66,7 @@ type Cluster struct {
 	connectionThreshold iatomic.Int // number of parallel opening connections
 
 	// Address translation, fixed at construction. The observer is the
-	// translator when it implements ClusterViewChangeObserver, else nil.
+	// translator unless it is one the client ships, else nil.
 	// translationMisses is set only when the user supplied AddressTranslator.
 	addressTranslator  AddressTranslator
 	translatorName     string
@@ -587,8 +587,8 @@ func (clstr *Cluster) setAddressTranslator(policy *ClientPolicy) {
 	clstr.addressTranslator = translator
 	clstr.translatorName = translatorDisplayName(translator)
 	clstr.translationOnMiss = policy.TranslationOnMiss
-	if observer, isObserver := translator.(ClusterViewChangeObserver); isObserver {
-		clstr.viewChangeObserver = observer
+	if !isBuiltInTranslator(translator) {
+		clstr.viewChangeObserver = translator
 	}
 }
 
