@@ -1015,6 +1015,19 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(elapsed).To(gm.BeNumerically(">=", interval), "the hung address is tried until the tend interval")
 		})
 
+		gg.It("reports the validation failure when the other address refuses", func() {
+			cluster := openCluster(4*time.Second, time.Hour)
+			startServer(first, port, nodeB)
+			policy := cluster.clientPolicy.Load().copy()
+			policy.ClusterName = "other-cluster"
+			cluster.clientPolicy.Store(policy)
+
+			_, err, _ := validate(cluster, registerHostname("mismatchrefused", first, second))
+
+			gm.Expect(err).To(gm.HaveOccurred())
+			gm.Expect(err.(*AerospikeError).ResultCode).To(gm.Equal(types.CLUSTER_NAME_MISMATCH_ERROR))
+		})
+
 		gg.It("connects a hostname with one address as before", func() {
 			hung := requireHung(1)
 			const timeout = time.Second

@@ -136,32 +136,33 @@ func (ndv *nodeValidator) validateNode(cluster *Cluster, host *Host) Error {
 // with a stagger delay, until the tend interval ends.
 func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
 	policy := cluster.clientPolicy.Load()
-	delay := peerStaggerDelay(policy, len(ndv.aliases))
 	deadline := time.Now().Add(policy.TendInterval)
+	attempt := staggeredConnect{
+		unanswered: ndv.aliases,
+		delay:      peerStaggerDelay(policy, len(ndv.aliases)),
+		deadline:   deadline,
+	}
 
-	remaining := ndv.aliases
-	connected := false
-	var resultErr Error
-	for {
-		var alias *Host
-		alias, remaining, resultErr = connectFirst(remaining, delay, deadline, resultErr)
-		if alias == nil {
-			break
-		}
-		connected = true
+	var validationErr Error
+	for alias := attempt.next(); alias != nil; alias = attempt.next() {
 		if err := ndv.validateAlias(cluster, alias); err != nil {
-			resultErr = chainErrors(err, resultErr)
 			logger.Logger.Debug("Aliases %s failed: %s", alias, err)
+			if validationErr == nil {
+				validationErr = err
+			}
 			continue
 		}
 		return nil
 	}
 
-	// A validation failure is the cause when an address connected.
-	if !connected && (len(remaining) > 0 || !time.Now().Before(deadline)) {
-		resultErr = chainErrors(newError(types.TIMEOUT, fmt.Sprintf("No connection to %s completed for %d addresses within %s", host, len(ndv.aliases), policy.TendInterval)), resultErr)
+	// The first validation failure is the cause when an address connected.
+	if validationErr != nil {
+		return validationErr
 	}
-	return resultErr
+	if len(attempt.unanswered) > 0 || !time.Now().Before(deadline) {
+		return chainErrors(newError(types.TIMEOUT, fmt.Sprintf("No connection to %s completed for %d addresses within %s", host, len(ndv.aliases), policy.TendInterval)), attempt.failures)
+	}
+	return attempt.failures
 }
 
 // peerStaggerDelay spaces the connect starts of a peer's addresses.
@@ -173,14 +174,19 @@ func peerStaggerDelay(policy *ClientPolicy, addressCount int) time.Duration {
 	return min(staggerDelay, max(minStaggerDelay, budget/time.Duration(addressCount)))
 }
 
-// connectFirst returns the first alias whose TCP connect completes, and the
-// aliases still worth trying: all but the returned and the failed ones. It
-// returns a nil alias once every connect failed or the deadline passed.
-// Connects start in order, the next one after delay or as soon as an earlier
-// one fails. Connects still running on return are cancelled. Each failed
-// connect is chained onto errs.
-func connectFirst(aliases []*Host, delay time.Duration, deadline time.Time, errs Error) (*Host, []*Host, Error) {
-	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+// staggeredConnect connects to a host's addresses in order, starting the next
+// after delay, or at once when one fails, until deadline.
+type staggeredConnect struct {
+	unanswered []*Host
+	delay      time.Duration
+	deadline   time.Time
+	failures   Error
+}
+
+// next returns the first address to connect and drops it and the failed ones
+// from unanswered. It returns nil when every connect failed or the deadline passed.
+func (attempt *staggeredConnect) next() *Host {
+	ctx, cancel := context.WithDeadline(context.Background(), attempt.deadline)
 	defer cancel()
 
 	type result struct {
@@ -189,33 +195,40 @@ func connectFirst(aliases []*Host, delay time.Duration, deadline time.Time, errs
 	}
 	results := make(chan result)
 	var dialer net.Dialer
-	failed := make([]bool, len(aliases))
-	remaining := func(skip int) []*Host {
-		rest := make([]*Host, 0, len(aliases))
-		for i, alias := range aliases {
-			if i != skip && !failed[i] {
-				rest = append(rest, alias)
+	aliases := attempt.unanswered
+	finished := make([]bool, len(aliases))
+	started, pending := 0, 0
+
+	defer func() {
+		timedOut := ctx.Err() != nil
+		unanswered := make([]*Host, 0, len(aliases))
+		for index, alias := range aliases {
+			if finished[index] {
+				continue
 			}
+			if timedOut && index < started {
+				logger.Logger.Debug("Aliases %s failed: connect timed out", alias)
+			}
+			unanswered = append(unanswered, alias)
 		}
-		return rest
-	}
+		attempt.unanswered = unanswered
+	}()
 
 	startNext := time.NewTimer(0)
 	defer startNext.Stop()
 
-	next, pending := 0, 0
 	for {
 		var start <-chan time.Time
-		if next < len(aliases) {
+		if started < len(aliases) {
 			start = startNext.C
 		} else if pending == 0 {
-			return nil, remaining(-1), errs
+			return nil
 		}
 
 		select {
 		case <-start:
-			index := next
-			next++
+			index := started
+			started++
 			pending++
 			address := net.JoinHostPort(aliases[index].Name, strconv.Itoa(aliases[index].Port))
 			go func() {
@@ -228,21 +241,22 @@ func connectFirst(aliases []*Host, delay time.Duration, deadline time.Time, errs
 				case <-ctx.Done():
 				}
 			}()
-			startNext.Reset(delay)
+			startNext.Reset(attempt.delay)
 		case r := <-results:
 			pending--
 			if r.err == nil {
-				return aliases[r.index], remaining(r.index), errs
+				finished[r.index] = true
+				return aliases[r.index]
 			}
 			if ctx.Err() != nil {
-				return nil, remaining(-1), errs
+				return nil
 			}
-			failed[r.index] = true
+			finished[r.index] = true
 			logger.Logger.Debug("Aliases %s failed: %s", aliases[r.index], r.err)
-			errs = chainErrors(errToAerospikeErr(nil, r.err), errs)
+			attempt.failures = chainErrors(errToAerospikeErr(nil, r.err), attempt.failures)
 			startNext.Reset(0)
 		case <-ctx.Done():
-			return nil, remaining(-1), errs
+			return nil
 		}
 	}
 }
