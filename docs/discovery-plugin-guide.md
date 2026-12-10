@@ -15,28 +15,20 @@ the address the client connects to.
 type SeedCandidateProvider interface {
 	RefreshSeedCandidates(seedContext *SeedCandidateContext) ([]*Host, error)
 	NeedsPeriodicRefresh() bool
-	SupportsDeadline() bool
+	SupportsDeadline() bool // optional
+	io.Closer               // optional
 }
 
 type AddressTranslator interface {
 	Translate(advertised Endpoint) (translated Host, ok bool)
+	ClusterViewChangeObserver // optional
+	io.Closer                 // optional
 }
 ```
 
-Optional interfaces:
-
-| Interface | Implemented by | Purpose |
-| --- | --- | --- |
-| `io.Closer` | provider or translator | Release resources when the client closes. |
-| `ClusterViewChangeObserver` | translator | `OnClusterViewChanged(viewChange int64)`, to drop cached state when the cluster view changes. |
-
-Declare the optional interfaces so the build checks the signatures. A `Close` method
-without an `error` result is not an `io.Closer` and is never called:
-
-```go
-var _ io.Closer = (*myProvider)(nil)
-var _ aerospike.ClusterViewChangeObserver = (*myTranslator)(nil)
-```
+Embed `SeedCandidateProviderDefaults` or `AddressTranslatorDefaults` by value, not as a
+pointer, and override only the optional methods you need. The defaults return false from
+`SupportsDeadline` and do nothing in `Close` and `OnClusterViewChanged`.
 
 `SeedCandidateContext` carries `ClusterName` (`ClientPolicy.ClusterName`), `ConfiguredSeeds`
 (the hosts passed to the client, read-only) and `TendIteration` (0 on the first call, then
@@ -137,7 +129,7 @@ it also wakes the refresh goroutine without waiting for it, at most once per
 | Method | Goroutine | When | What it may do |
 | --- | --- | --- | --- |
 | `Translate` | The goroutine that creates the client while it seeds the cluster, then the tend goroutine | For every advertised address: when a seed is validated, and when a node's peers list changes | In-memory lookup only. No locks, no I/O, no DNS resolution. Target p99 under 1 ms. |
-| `OnClusterViewChanged` | The tend goroutine | When a tend changes the node set or an advertised address; `viewChange` increases by 1 each time | In-memory only. A panic is logged at warning level and does not stop the tend. |
+| `OnClusterViewChanged` | The tend goroutine | At most once per tend that changes the node set or an advertised address; `viewChange` increases by 1 each call. Not called for the view built at client creation | In-memory only. A panic is logged at warning level and does not stop the tend. |
 | `Close` | The goroutine that closes the client, after tend has stopped; the one that creates it when creation fails or when it rejects the configuration file | Once, after every other call has returned | Release resources. |
 
 ## Writing a provider
@@ -297,6 +289,7 @@ table. The provider only reads a field, so it runs in either execution mode:
 
 ```go
 type hostListProvider struct {
+	aerospike.SeedCandidateProviderDefaults
 	hosts atomic.Pointer[[]*aerospike.Host]
 }
 
@@ -324,6 +317,7 @@ func (provider *hostListProvider) NeedsPeriodicRefresh() bool { return true }
 func (provider *hostListProvider) SupportsDeadline() bool     { return true }
 
 type natTableTranslator struct {
+	aerospike.AddressTranslatorDefaults
 	table map[string]aerospike.Host
 }
 

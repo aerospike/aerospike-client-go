@@ -73,8 +73,8 @@ type Endpoint struct {
 // returned port outside 1-65535. ClientPolicy.TranslationOnMiss decides what
 // happens on a miss.
 //
-// A translator embeds AddressTranslatorDefaults and overrides only the
-// optional methods it needs.
+// A translator embeds AddressTranslatorDefaults by value, not as a pointer,
+// and overrides only the optional methods it needs.
 type AddressTranslator interface {
 	Translate(advertised Endpoint) (translated Host, ok bool)
 
@@ -83,8 +83,8 @@ type AddressTranslator interface {
 
 	// Close is optional. The client calls it once, after its last call to the
 	// translator: on client close, on a failed client creation, or when it
-	// rejects the configuration file naming the translator. Errors and panics
-	// are logged.
+	// rejects the configuration file naming the translator, which then was
+	// never used. Errors and panics are logged.
 	io.Closer
 
 	mustEmbedAddressTranslatorDefaults()
@@ -103,9 +103,9 @@ func (AddressTranslatorDefaults) mustEmbedAddressTranslatorDefaults() {}
 
 // ClusterViewChangeObserver is notified when the cluster view changes.
 //
-// OnClusterViewChanged runs on the tend goroutine whenever the node set or an
-// advertised address changes, incrementing viewChange by 1. It must not block or
-// perform I/O.
+// OnClusterViewChanged runs on the tend goroutine at most once per tend that
+// changes the node set or an advertised address; viewChange counts the calls.
+// The initial view is not reported. It must not block or perform I/O.
 type ClusterViewChangeObserver interface {
 	OnClusterViewChanged(viewChange int64)
 }
@@ -116,6 +116,14 @@ func closeAddressTranslator(translator AddressTranslator) {
 		return
 	}
 	closeDiscoveryPlugin(translator, "Address translator "+translatorDisplayName(translator))
+}
+
+// requireTranslatorDefaultsEmbeddedByValue rejects a translator that embeds AddressTranslatorDefaults as a nil pointer.
+func requireTranslatorDefaultsEmbeddedByValue(translator AddressTranslator) Error {
+	if translator == nil || defaultsReachable(translator.mustEmbedAddressTranslatorDefaults) {
+		return nil
+	}
+	return newError(types.PARAMETER_ERROR, "Address translator "+translatorDisplayName(translator)+" embeds AddressTranslatorDefaults as a nil pointer, embed it by value")
 }
 
 // isBuiltInTranslator reports whether translator ships with the client. Built-in

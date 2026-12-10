@@ -23,6 +23,8 @@ import (
 
 	gg "github.com/onsi/ginkgo/v2"
 	gm "github.com/onsi/gomega"
+
+	"github.com/aerospike/aerospike-client-go/v8/types"
 )
 
 var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
@@ -250,6 +252,37 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 		}, "Address translator *aerospike.closeTrackingTranslator close failed: translator close failure"),
 	)
 
+	gg.DescribeTable("handles a seed provider that embeds its defaults as a nil pointer by FailIfNotConnected",
+		func(failIfNotConnected bool) {
+			const message = "embeds SeedCandidateProviderDefaults as a nil pointer"
+			logs := captureWarnLogs()
+			translator := &closeTrackingTranslator{}
+			policy := discoveryPluginPolicy(&nilEmbeddedDefaultsSeedProvider{}, translator)
+			policy.DiscoveryExecutionMode = DiscoveryExecutionTend
+			policy.FailIfNotConnected = failIfNotConnected
+
+			client, err := buildClient(policy, deadSeed)
+
+			if failIfNotConnected {
+				gm.Expect(client).To(gm.BeNil())
+				var clientErr Error
+				gm.Expect(errors.As(err, &clientErr)).To(gm.BeTrue(), "the build panicked instead of returning an error: %v", err)
+				gm.Expect(clientErr.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+				gm.Expect(err.Error()).To(gm.ContainSubstring(message))
+				gm.Expect(translator.closeCalls.Load()).To(gm.Equal(int64(1)))
+				return
+			}
+
+			gm.Expect(client).ToNot(gm.BeNil(), "the build failed: %v", err)
+			gm.Expect(client.cluster.seedSnapshot()).To(gm.ConsistOf(gm.HaveField("Port", deadSeed.Port)))
+			gm.Expect(logs.linesNaming(message)).To(gm.HaveLen(1))
+			client.Close()
+			gm.Eventually(translator.closeCalls.Load, "2s", "10ms").Should(gm.Equal(int64(1)))
+		},
+		gg.Entry("returns the error when FailIfNotConnected is set", true),
+		gg.Entry("logs the error and uses the configured seeds otherwise", false),
+	)
+
 	gg.It("logs no plugin close failure when a client without discovery plugins is rejected for its policy", func() {
 		logs := captureWarnLogs()
 		policy := discoveryPluginPolicy(nil, nil)
@@ -334,3 +367,15 @@ func (noHostsSeedProvider) RefreshSeedCandidates(*SeedCandidateContext) ([]*Host
 }
 func (noHostsSeedProvider) NeedsPeriodicRefresh() bool { return true }
 func (noHostsSeedProvider) SupportsDeadline() bool     { return false }
+
+// nilEmbeddedDefaultsSeedProvider embeds its defaults as a nil pointer, so
+// every promoted default method panics.
+type nilEmbeddedDefaultsSeedProvider struct {
+	*SeedCandidateProviderDefaults
+}
+
+func (*nilEmbeddedDefaultsSeedProvider) RefreshSeedCandidates(*SeedCandidateContext) ([]*Host, error) {
+	return nil, nil
+}
+
+func (*nilEmbeddedDefaultsSeedProvider) NeedsPeriodicRefresh() bool { return true }

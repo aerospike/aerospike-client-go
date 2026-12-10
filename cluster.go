@@ -50,7 +50,7 @@ type Cluster struct {
 	// Only accessed within cluster tend goroutine.
 	nodesMap sm.Map[string, *Node]
 
-	// Active nodes. Only addNodes and removeNodes write it.
+	// Active nodes.
 	nodes     iatomic.SyncVal[[]*Node]
 	stats     map[string]*nodeStats //host => stats
 	statsLock sync.Mutex
@@ -66,27 +66,30 @@ type Cluster struct {
 	infoPolicy          InfoPolicy
 	connectionThreshold iatomic.Int // number of parallel opening connections
 
-	// Address translation, fixed at construction. The observer is nil for a
-	// built-in translator.
-	// translationMisses is set only when the user supplied AddressTranslator.
-	addressTranslator  AddressTranslator
-	translatorName     string
-	translationOnMiss  TranslationMissMode
-	translationMisses  *translationMisses
+	// addressTranslator maps advertised addresses to dialable hosts; fixed at construction.
+	addressTranslator AddressTranslator
+
+	translatorName    string
+	translationOnMiss TranslationMissMode
+	// translationMisses counts advertised addresses the translator could not map.
+	// It is nil unless the user supplied the translator.
+	translationMisses *translationMisses
+	// viewChangeObserver is told when the cluster view changes so the translator can drop stale mappings.
+	// It is nil for built-in translators.
 	viewChangeObserver ClusterViewChangeObserver
 
 	// Periodic seed refresh, fixed at construction.
 	seedRefresher *seedRefresher
 
-	// viewChangeCount is the last count passed to the observer. Tend goroutine
-	// only.
+	// viewChangeCount numbers the view changes reported to the observer.
 	viewChangeCount int64
 
-	// viewChanged marks a view change not yet reported.
+	// viewChanged is set when nodes join or leave or a node's advertised hosts change.
+	// The next notify clears it and calls the observer.
 	viewChanged iatomic.Bool
 
-	// initViewDone is set when NewCluster returns. Earlier changes are not
-	// reported.
+	// initViewDone is set when NewCluster returns.
+	// Changes seen before then are cleared without calling the observer.
 	initViewDone iatomic.Bool
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
@@ -100,8 +103,7 @@ type Cluster struct {
 	closed      iatomic.Bool
 	tendCount   int
 
-	// initTendsDone closes when the startup tends end. Periodic tending and
-	// the release in Close wait for it.
+	// initTendsDone closes when the startup tends return, and periodic tending and the translator release wait for it.
 	initTendsDone    chan struct{}
 	translatorClosed iatomic.Bool
 
@@ -167,6 +169,13 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 			closeAddressTranslator(loadedPolicy.AddressTranslator)
 		}
 	}()
+
+	usablePolicy, policyErr := loadedPolicy.requirePluginDefaultsByValue()
+	if policyErr != nil {
+		return nil, policyErr
+	}
+	policy.Store(usablePolicy)
+	loadedPolicy = usablePolicy
 
 	// Validate the policy params
 	if loadedPolicy.MinConnectionsPerNode > loadedPolicy.ConnectionQueueSize {
@@ -765,8 +774,8 @@ func nextAdvertisedHost(hosts []byte) (host, rest []byte) {
 	return hosts, nil
 }
 
-// splitAdvertisedHost returns a host's address and port, or defaultPort when
-// none is written. ParseHost has already validated the port.
+// splitAdvertisedHost returns a host's address and port, or defaultPort when none is written,
+// reading the port as plain unsigned digits.
 func splitAdvertisedHost(host []byte, defaultPort int) ([]byte, int) {
 	address, portText, hasPort := splitHost(host)
 	if !hasPort {

@@ -14,7 +14,11 @@
 
 package aerospike
 
-import "io"
+import (
+	"io"
+
+	"github.com/aerospike/aerospike-client-go/v8/types"
+)
 
 // SeedCandidateContext describes one seed refresh call to a
 // SeedCandidateProvider.
@@ -36,8 +40,8 @@ type SeedCandidateContext struct {
 // SeedCandidateProvider supplies bootstrap and re-seed hosts. It does not
 // define cluster membership. Nodes come from the server's peers lists.
 //
-// A provider embeds SeedCandidateProviderDefaults and overrides only the
-// optional methods it needs.
+// A provider embeds SeedCandidateProviderDefaults by value, not as a pointer,
+// and overrides only the optional methods it needs.
 type SeedCandidateProvider interface {
 	// RefreshSeedCandidates returns seed candidates in preference order.
 	// An empty list is valid, not an error. A nil host, an empty name or a
@@ -56,8 +60,8 @@ type SeedCandidateProvider interface {
 
 	// Close is optional. The client calls it once, after its last call to the
 	// provider: on client close, on a failed client creation, or when it
-	// rejects the configuration file naming the provider. Errors and panics
-	// are logged.
+	// rejects the configuration file naming the provider, which then was
+	// never used. Errors and panics are logged.
 	io.Closer
 
 	mustEmbedSeedCandidateProviderDefaults()
@@ -74,3 +78,11 @@ func (SeedCandidateProviderDefaults) SupportsDeadline() bool { return false }
 func (SeedCandidateProviderDefaults) Close() error { return nil }
 
 func (SeedCandidateProviderDefaults) mustEmbedSeedCandidateProviderDefaults() {}
+
+// requireSeedProviderDefaultsEmbeddedByValue rejects a seed provider that embeds SeedCandidateProviderDefaults as a nil pointer.
+func requireSeedProviderDefaultsEmbeddedByValue(provider SeedCandidateProvider) Error {
+	if provider == nil || defaultsReachable(provider.mustEmbedSeedCandidateProviderDefaults) {
+		return nil
+	}
+	return newError(types.PARAMETER_ERROR, "Seed candidate provider "+seedProviderDisplayName(provider)+" embeds SeedCandidateProviderDefaults as a nil pointer, embed it by value")
+}
