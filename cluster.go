@@ -93,7 +93,7 @@ type Cluster struct {
 	initViewDone iatomic.Bool
 
 	// validAddresses is the IP address each peer hostname last joined a node on.
-	// Only accessed within cluster tend goroutine.
+	// Written only on the cluster tend goroutine; read by peer validation during the tend.
 	validAddresses map[hostAndPort]netip.Addr
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
@@ -485,6 +485,7 @@ func (clstr *Cluster) tend() Error {
 		}
 		clstr.removeNodes(nodesToRemove)
 		clstr.aggregateNodeStats(nodesToRemove)
+		clstr.forgetValidAddresses(nodesToRemove)
 	}
 
 	// Add nodes in a batch.
@@ -661,7 +662,9 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 
 		node := clstr.createNode(nv)
 		peers.addNode(nv.name, node)
-		clstr.rememberValidAddress(nv)
+		if nv.name == candidate.nodeName {
+			clstr.rememberValidAddress(nv)
+		}
 
 		// Preventing duplicate entries.
 		if candidate.replaceNode != nil && !peers.containsNodeToRemove(candidate.replaceNode) {
@@ -675,17 +678,38 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 // rememberValidAddress records the IP address nv joined a node on for the
 // hostname it was validated from, so that address is tried first next time.
 func (clstr *Cluster) rememberValidAddress(nv *nodeValidator) {
-	if nv.failoverHostname == "" || nv.connectHost == nil {
-		return
-	}
-	address, err := netip.ParseAddr(nv.connectHost.Name)
-	if err != nil {
+	key, address, ok := hostnameJoinedOn(nv.failoverHostname, nv.connectHost)
+	if !ok {
 		return
 	}
 	if clstr.validAddresses == nil {
 		clstr.validAddresses = make(map[hostAndPort]netip.Addr)
 	}
-	clstr.validAddresses[hostAndPort{host: nv.failoverHostname, port: nv.connectHost.Port}] = socketIP(address)
+	clstr.validAddresses[key] = address
+}
+
+// forgets the address each removed node joined on, unless
+// its hostname has joined a node on another address since.
+func (clstr *Cluster) forgetValidAddresses(removed []*Node) {
+	for _, node := range removed {
+		key, address, ok := hostnameJoinedOn(node.failoverHostname, node.connectHost)
+		if ok && clstr.validAddresses[key] == address {
+			delete(clstr.validAddresses, key)
+		}
+	}
+}
+
+// returns the hostname and port a node was joined by, and the IP
+// address it joined on. ok is false when the node was not joined by a hostname.
+func hostnameJoinedOn(hostname string, connectHost *Host) (key hostAndPort, address netip.Addr, ok bool) {
+	if hostname == "" || connectHost == nil {
+		return
+	}
+	address, err := netip.ParseAddr(connectHost.Name)
+	if err != nil {
+		return
+	}
+	return hostAndPort{host: hostname, port: connectHost.Port}, socketIP(address), true
 }
 
 // lastValidAddressFirst moves the address host last joined a node on to the

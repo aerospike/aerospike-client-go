@@ -1300,6 +1300,59 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(ordered[0].Name).To(gm.Equal(second.String()))
 			gm.Expect(ordered[1].Name).To(gm.Equal(first.String()))
 		})
+
+		gg.It("rejoins a peer on its new address after another node took the address it last joined on", func() {
+			opened, bOnSecond := joinBOnSecond()
+			seed.setPeers(fmt.Sprintf("2,3000,[[%s,,[%s:%d]],[%s,,[%s]]]",
+				nodeB, hostB, peerPort, nodeC, net.JoinHostPort(second.String(), strconv.Itoa(peerPort))))
+			generation := 1
+			tendWithNewPeersGeneration := func() {
+				generation++
+				seed.setPeersGeneration(generation)
+				_ = opened.cluster.tend()
+			}
+
+			bOnSecond.close()
+			startServer(second, peerPort, nodeC)
+			startServer(first, peerPort, nodeB)
+
+			for tend := 0; tend < 3 && nodeNamed(opened, nodeB) != nil; tend++ {
+				tendWithNewPeersGeneration()
+			}
+			gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeNil(), "B is removed once C answers on its address")
+			gm.Expect(nodeOnAddress(opened, nodeC, second)).To(gm.BeTrue(), "C joins on the address B left")
+
+			for range 3 {
+				tendWithNewPeersGeneration()
+			}
+			gm.Expect(nodeOnAddress(opened, nodeB, first)).To(gm.BeTrue(), "B rejoins through its hostname on its new address")
+			gm.Expect(nodeOnAddress(opened, nodeC, second)).To(gm.BeTrue(), "C stays on its address")
+		})
+
+		gg.It("does not prefer the address of a peer's hostname where another node answered", func() {
+			seedPort = freePortOn(first)
+			peerPort = freePortOn(first, second)
+			seed = startServer(first, seedPort, nodeA)
+			hostB = registerHostname("other", second, first)
+			seed.setPeers("1,3000,[[" + nodeB + ",,[" + hostB + ":" + strconv.Itoa(peerPort) + "]]]")
+			startServer(second, peerPort, nodeC)
+			startServer(first, peerPort, nodeB)
+
+			opened := connectWith(first.String(), seedPort, 2*time.Second, time.Hour)
+			gm.Eventually(func() bool { return nodeOnAddress(opened, nodeC, second) }, 5*time.Second, 5*time.Millisecond).Should(gm.BeTrue(), "C answers first on B's hostname and joins")
+			gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeNil())
+
+			seed.setPeers(fmt.Sprintf("2,3000,[[%s,,[%s:%d]],[%s,,[%s]]]",
+				nodeB, hostB, peerPort, nodeC, net.JoinHostPort(second.String(), strconv.Itoa(peerPort))))
+			setAddresses(hostB, first, second)
+			for generation := 2; generation <= 4; generation++ {
+				seed.setPeersGeneration(generation)
+				_ = opened.cluster.tend()
+			}
+
+			gm.Expect(nodeOnAddress(opened, nodeB, first)).To(gm.BeTrue(), "B joins once the resolver lists its address first")
+			gm.Expect(nodeOnAddress(opened, nodeC, second)).To(gm.BeTrue(), "C stays on its address")
+		})
 	})
 
 	gg.DescribeTable("orders a peer hostname's addresses with the last valid one first",
