@@ -2210,7 +2210,7 @@ var _ = gg.Describe("Query Top-K", func() {
 			gm.Expect(recordset.TaskId()).ToNot(gm.Equal(firstTaskID))
 		})
 
-		gg.It("keeps a plain query returning every record and then the retried INDEX_NOTFOUND error", func() {
+		gg.It("keeps a plain query returning every record without the retried INDEX_NOTFOUND error", func() {
 			recordset, firstTaskID := startAndRecover(filteredStatement(false), retryingPolicy(3), 1)
 
 			var records int
@@ -2224,8 +2224,7 @@ var _ = gg.Describe("Query Top-K", func() {
 			}
 
 			gm.Expect(records).To(gm.Equal(len(keys)))
-			gm.Expect(errs).To(gm.HaveLen(1))
-			gm.Expect(errs[0].Matches(ast.INDEX_NOTFOUND)).To(gm.BeTrue(), errs[0].Error())
+			gm.Expect(errs).To(gm.BeEmpty())
 			gm.Expect(recordset.TaskId()).ToNot(gm.Equal(firstTaskID))
 		})
 

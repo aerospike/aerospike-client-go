@@ -123,6 +123,10 @@ func NewKeyWithDigest(namespace string, setName string, key any, digest []byte) 
 		return nil, newError(types.PARAMETER_ERROR, "Invalid key type: Vector")
 	}
 
+	if v, ok := newKey.userKey.(invalidValue); ok {
+		return nil, v.err()
+	}
+
 	if err := newKey.SetDigest(digest); err != nil {
 		return nil, err
 	}

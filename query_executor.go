@@ -1,4 +1,4 @@
-// Copyright 2014-2022 Aerospike, Inc.
+// Copyright 2014-2026 Aerospike, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -69,15 +69,18 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 
 		done, err := tracker.isClusterComplete(clnt.Cluster(), &policy.BasePolicy)
 		if !recordset.IsActive() || done || err != nil {
-			if err != nil && merger != nil {
-				err = chainErrors(err, retriedErrs)
-			}
-			errs = chainErrors(err, errs)
 			// Query is complete.
-			if errs != nil {
+			// The errors of the attempts that were retried are only reported if the
+			// query failed. Errors that can't be retried were already sent by the command.
+			if err != nil {
+				if merger != nil {
+					err = chainErrors(err, retriedErrs)
+				}
+				errs = chainErrors(err, errs)
 				tracker.partitionError()
 				recordset.sendError(errs)
-			} else if merger != nil {
+			} else if merger != nil && errs == nil {
+				// A top k missing a failed node's records is not sent.
 				sendTopKResults(recordset, merger.results())
 			}
 			return
