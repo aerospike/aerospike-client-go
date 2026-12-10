@@ -53,7 +53,7 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 			continue
 		}
 
-		if owner := clstr.healthyNodeThisTend(ps, nv.dialedHost, p.nodeName, sameSocket); owner != nil {
+		if owner := clstr.healthyNodeThisTend(ps, nv.connectHost, p.nodeName, sameSocket); owner != nil {
 			shared = append(shared, sharedAddress{host: host, owner: owner.name})
 			notTried = p.hosts[i+1:]
 			collided = true
@@ -121,19 +121,21 @@ func sameAddress(h1, h2 *Host) bool {
 	return h1.Port == h2.Port && strings.EqualFold(h1.Name, h2.Name)
 }
 
-// sameSocket reports whether both hosts are one socket: the same port and,
-// when both names are IP addresses, the same IP in any text form, ignoring an
-// IPv6 zone. Other names are compared as in sameAddress.
+// sameSocket reports whether both hosts are one socket: the same port and the
+// same address as in sameAddressValue.
 func sameSocket(h1, h2 *Host) bool {
-	if h1.Port != h2.Port {
-		return false
-	}
-	ip1, err1 := netip.ParseAddr(h1.Name)
-	ip2, err2 := netip.ParseAddr(h2.Name)
+	return h1.Port == h2.Port && sameAddressValue(h1.Name, h2.Name)
+}
+
+// sameAddressValue reports whether both names are the same IP in any text form,
+// ignoring an IPv6 zone, or the same hostname in any letter case.
+func sameAddressValue(name1, name2 string) bool {
+	ip1, err1 := netip.ParseAddr(name1)
+	ip2, err2 := netip.ParseAddr(name2)
 	if err1 == nil && err2 == nil {
 		return socketIP(ip1) == socketIP(ip2)
 	}
-	return strings.EqualFold(h1.Name, h2.Name)
+	return strings.EqualFold(name1, name2)
 }
 
 // socketKey is host as a map key that matches IP addresses as sameSocket does

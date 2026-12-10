@@ -233,6 +233,42 @@ var _ = gg.Describe("Seed validation against a scripted server", gg.Label("disco
 		gm.Expect(validator.primaryHost.Name).To(gm.Equal(serverAddress.Name))
 		gm.Expect(validator.primaryHost.Port).To(gm.Equal(serverAddress.Port))
 	})
+
+	gg.It("keeps every pooled connection of a load balancer seed replaced by a hostname on the IP it validated", func() {
+		serverAddress := server.host()
+		advertisedHostname := "localhost"
+		translator, terr := NewPortMapAddressTranslator(map[string]string{
+			"10.88.0.7:3100": advertisedHostname + ":" + strconv.Itoa(serverAddress.Port),
+		})
+		gm.Expect(terr).ToNot(gm.HaveOccurred())
+
+		policy := NewClientPolicy()
+		policy.UseServicesAlternate = true
+		policy.AddressTranslator = translator
+		cluster := newValidationCluster(policy)
+		server.setReply("service-clear-alt", "10.88.0.7:3100")
+
+		// validateNode turns detection off for a loopback seed, so validate the alias directly.
+		validator := &nodeValidator{detectLoadBalancer: true, aliases: []*Host{serverAddress}}
+		gm.Expect(validator.validateAlias(cluster, serverAddress)).To(gm.Succeed())
+
+		node := newNode(cluster, validator)
+		gm.Expect(node.GetHost().Name).To(gm.Equal(advertisedHostname), "the node should report the advertised hostname")
+		gm.Expect(node.GetHost().Port).To(gm.Equal(serverAddress.Port))
+		gm.Expect(node.dialHost().Name).To(gm.Equal(serverAddress.Name), "the node should dial the IP it validated, not the hostname")
+		gm.Expect(node.dialHost().Port).To(gm.Equal(serverAddress.Port))
+
+		for range 3 {
+			conn, err := node.newConnection(true)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			remote := conn.conn.RemoteAddr().(*net.TCPAddr)
+			conn.Close()
+			gm.Expect(remote.IP.String()).To(gm.Equal(serverAddress.Name), "every connection should dial the validated IP, not the hostname")
+			gm.Expect(remote.Port).To(gm.Equal(serverAddress.Port))
+		}
+		gm.Expect(node.stats.ConnectionsAttempts.Get()).To(gm.Equal(3), "each connection should be one dial attempt")
+		gm.Expect(node.stats.ConnectionsFailed.Get()).To(gm.BeZero())
+	})
 })
 
 // fakeInfoServer is a loopback TCP server speaking the info protocol. Tests

@@ -55,7 +55,7 @@ type Node struct {
 	hostName string
 	// failoverHostname is resolved again to find a failed node.
 	failoverHostname string
-	// moveAddress is the last failoverHostname address tried, cleared on refresh.
+	// moveAddress is the last move address tried, cleared on refresh.
 	// Refresh and the move never overlap, so it needs no lock.
 	moveAddress string
 	// advertisedHosts is the node's last advertised host list, as written, and
@@ -63,9 +63,8 @@ type Node struct {
 	// goroutine only.
 	advertisedHosts       []byte
 	advertisedDefaultPort int
-	// dialedHost is the address the node answered on when it was validated.
-	// It differs from host when load balancer detection replaced host.
-	dialedHost  *Host
+	// connectHost is the IP address the node was validated on and new connections dial.
+	connectHost *Host
 	aliases     iatomic.TypedVal[[]*Host]
 	stats       nodeStats
 	sessionInfo iatomic.TypedVal[*sessionInfo]
@@ -106,7 +105,7 @@ func newNode(cluster *Cluster, nv *nodeValidator) *Node {
 		cluster:          cluster,
 		name:             nv.name,
 		host:             nv.primaryHost,
-		dialedHost:       nv.dialedHost,
+		connectHost:      nv.connectHost,
 		failoverHostname: nv.failoverHostname,
 
 		features:      nv.features,
@@ -525,7 +524,7 @@ func (nd *Node) newConnection(overrideThreshold bool) (*Connection, Error) {
 	}
 
 	nd.stats.ConnectionsAttempts.IncrementAndGet()
-	conn, err := NewConnection(clusterClientPolicy, nd.host)
+	conn, err := NewConnection(clusterClientPolicy, nd.dialHost())
 	if err != nil {
 		nd.incrErrorCount()
 		nd.connectionCount.DecrementAndGet()
@@ -647,6 +646,14 @@ func (nd *Node) PutConnection(conn *Connection) {
 // InvalidateConnection closes and discards a connection from the pool.
 func (nd *Node) InvalidateConnection(conn *Connection) {
 	conn.Close()
+}
+
+// dialHost returns the address new connections to the node dial.
+func (nd *Node) dialHost() *Host {
+	if nd.connectHost != nil {
+		return nd.connectHost
+	}
+	return nd.host
 }
 
 // GetHost retrieves host for the node.

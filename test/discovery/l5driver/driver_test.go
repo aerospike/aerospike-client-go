@@ -706,3 +706,13 @@ func TestTrafficAddressStaysOnThePreviousAddressWhileNoConnectionSends(t *testin
 		t.Fatalf("address %v, want 127.0.0.2 while nothing sends and a connection to it is open", address)
 	}
 }
+
+func TestTrafficAddressStaysOnThePreviousAddressOnceEveryConnectionIsClosed(t *testing.T) {
+	port := listenOnTwoLoopbackAddresses(t)
+	dialLoopback(t, "127.0.0.2", port).Close()
+
+	previous := "127.0.0.2"
+	if address := trafficAddress(port, &previous, trafficTestWindow); address == nil || *address != "127.0.0.2" {
+		t.Fatalf("address %v, want 127.0.0.2: a node with no connection has not moved", address)
+	}
+}

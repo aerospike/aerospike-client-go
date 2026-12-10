@@ -17,6 +17,7 @@ package dns
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -143,7 +144,7 @@ func parseServer(server string) (string, error) {
 		host = server[1:end]
 	}
 
-	if net.ParseIP(host) == nil {
+	if _, err := netip.ParseAddr(host); err != nil {
 		return "", fmt.Errorf("Invalid DNS seed provider server: '%s': expected an IP address", server)
 	}
 	if port < 1 || port > 65535 {

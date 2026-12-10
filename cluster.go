@@ -18,7 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"maps"
-	"net"
+	"net/netip"
 	"runtime/debug"
 	"slices"
 	"sync"
@@ -91,6 +91,10 @@ type Cluster struct {
 	// initViewDone is set when NewCluster returns.
 	// Changes seen before then are cleared without calling the observer.
 	initViewDone iatomic.Bool
+
+	// validAddresses is the IP address each peer hostname last joined a node on.
+	// Written only on the cluster tend goroutine; read by peer validation during the tend.
+	validAddresses map[hostAndPort]netip.Addr
 
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
 	totalTimeoutExceededCount iatomic.Int // number of times the commands on this cluster were exceeded the specified total timeout
@@ -481,6 +485,7 @@ func (clstr *Cluster) tend() Error {
 		}
 		clstr.removeNodes(nodesToRemove)
 		clstr.aggregateNodeStats(nodesToRemove)
+		clstr.forgetValidAddresses(nodesToRemove)
 	}
 
 	// Add nodes in a batch.
@@ -617,7 +622,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 	byName := make(map[string][]*peer, len(candidates))
 	for _, candidate := range candidates {
 		if nv := candidate.validated; nv != nil {
-			address := socketKey(nv.primaryHost)
+			address := socketKey(nv.validatedSocket())
 			byAddress[address] = append(byAddress[address], candidate)
 			byName[nv.name] = append(byName[nv.name], candidate)
 		}
@@ -630,7 +635,7 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 			continue
 		}
 
-		address := socketKey(nv.primaryHost)
+		address := socketKey(nv.validatedSocket())
 		if existing := clstr.findNodeByName(nv.name); existing != nil && existing.name != candidate.nodeName {
 			clstr.warnAddressCollision(candidate.nodeName, existing.name, nv.primaryHost)
 			continue
@@ -657,6 +662,9 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 
 		node := clstr.createNode(nv)
 		peers.addNode(nv.name, node)
+		if nv.name == candidate.nodeName {
+			clstr.rememberValidAddress(nv)
+		}
 
 		// Preventing duplicate entries.
 		if candidate.replaceNode != nil && !peers.containsNodeToRemove(candidate.replaceNode) {
@@ -665,6 +673,61 @@ func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Nod
 		added = append(added, node)
 	}
 	return added
+}
+
+// rememberValidAddress records the IP address nv joined a node on for the
+// hostname it was validated from, so that address is tried first next time.
+func (clstr *Cluster) rememberValidAddress(nv *nodeValidator) {
+	key, address, ok := hostnameJoinedOn(nv.failoverHostname, nv.connectHost)
+	if !ok {
+		return
+	}
+	if clstr.validAddresses == nil {
+		clstr.validAddresses = make(map[hostAndPort]netip.Addr)
+	}
+	clstr.validAddresses[key] = address
+}
+
+// forgets the address each removed node joined on, unless
+// its hostname has joined a node on another address since.
+func (clstr *Cluster) forgetValidAddresses(removed []*Node) {
+	for _, node := range removed {
+		key, address, ok := hostnameJoinedOn(node.failoverHostname, node.connectHost)
+		if ok && clstr.validAddresses[key] == address {
+			delete(clstr.validAddresses, key)
+		}
+	}
+}
+
+// returns the hostname and port a node was joined by, and the IP
+// address it joined on. ok is false when the node was not joined by a hostname.
+func hostnameJoinedOn(hostname string, connectHost *Host) (key hostAndPort, address netip.Addr, ok bool) {
+	if hostname == "" || connectHost == nil {
+		return
+	}
+	address, err := netip.ParseAddr(connectHost.Name)
+	if err != nil {
+		return
+	}
+	return hostAndPort{host: hostname, port: connectHost.Port}, socketIP(address), true
+}
+
+// lastValidAddressFirst moves the address host last joined a node on to the
+// front of aliases, keeping the resolver order of the rest.
+func (clstr *Cluster) lastValidAddressFirst(aliases []*Host, host *Host) []*Host {
+	last, exists := clstr.validAddresses[hostAndPort{host: host.Name, port: host.Port}]
+	if !exists {
+		return aliases
+	}
+	for i, alias := range aliases {
+		if address, err := netip.ParseAddr(alias.Name); err == nil && socketIP(address) == last {
+			ordered := make([]*Host, 0, len(aliases))
+			ordered = append(ordered, alias)
+			ordered = append(ordered, aliases[:i]...)
+			return append(ordered, aliases[i+1:]...)
+		}
+	}
+	return aliases
 }
 
 // otherPeer returns a peer in list other than self, or nil.
@@ -719,7 +782,7 @@ func (clstr *Cluster) healthyNodeThisTend(ps *peers, host *Host, skipNodeName st
 func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
 	for _, node := range nodes {
 		if node.name != skipNodeName && node.active.Get() && node.failures.Get() == 0 &&
-			(sameHost(node.host, host) || (node.dialedHost != nil && sameHost(node.dialedHost, host))) {
+			(sameHost(node.host, host) || (node.connectHost != nil && sameHost(node.connectHost, host))) {
 			return node
 		}
 	}
@@ -819,16 +882,20 @@ const moveFailedTends = 3
 // per tend, bounded by moveTimeout, so a dead or silent address cannot stall
 // the tend.
 func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.Guard[partitionMap]) {
-	if node.failures.Get() < moveFailedTends || !node.active.Get() || node.failoverHostname == "" {
+	if node.failures.Get() < moveFailedTends || !node.active.Get() {
+		return
+	}
+	hostname := moveHostname(node)
+	if hostname == "" {
 		return
 	}
 
-	addresses, err := lookupHost(node.failoverHostname)
+	addresses, err := lookupHost(hostname)
 	if err != nil || len(addresses) == 0 {
 		return
 	}
 
-	address := nextMoveAddress(addresses, node.moveAddress, node.host.Name)
+	address := nextMoveAddress(addresses, node.moveAddress, node.dialHost().Name)
 	if address == "" {
 		return
 	}
@@ -842,12 +909,12 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		seedOnlyCluster:  clientPolicy.SeedOnlyCluster,
 		failoverHostname: node.failoverHostname,
 	}
-	if err := nv.validateAliasWithin(clstr, host, moveTimeout(clientPolicy), true); err != nil {
-		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, node.failoverHostname, err)
+	if err := nv.validateMoveAddress(clstr, host, moveTimeout(clientPolicy)); err != nil {
+		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, hostname, err)
 		return
 	}
 	if nv.name != node.name {
-		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, node.failoverHostname, nv.name, node.name)
+		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, hostname, nv.name, node.name)
 		return
 	}
 	// Moves run before peers are parsed, so the nodes added so far this tend
@@ -857,18 +924,35 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 		clstr.warnAddressCollision(node.name, owner.name, nv.primaryHost)
 		return
 	}
+	if hostname == node.host.Name {
+		// A node joined by its advertised hostname keeps reporting it.
+		nv.primaryHost = node.host
+	}
 
 	replacement := clstr.createNode(&nv)
 	replacement.advertisedHosts = node.advertisedHosts
 	replacement.advertisedDefaultPort = node.advertisedDefaultPort
 	peers.addNode(node.name, replacement)
+	clstr.rememberValidAddress(&nv)
 	partMap.InitDoVal(clstr.getPartitions().clone, func(partitions partitionMap) {
 		replacement.refreshPartitions(peers, partitions, true)
 	})
 	if !peers.containsNodeToRemove(node) {
 		peers.addNodesToRemove(node)
 	}
-	logger.Logger.Info("Move node %s %s from %s to %s", node.name, node.failoverHostname, node.host, replacement.host)
+	logger.Logger.Info("Move node %s %s from %s to %s", node.name, hostname, node.dialHost(), replacement.dialHost())
+}
+
+// moveHostname returns the hostname a failing node is moved by: its failover
+// hostname, else its host when that is a hostname other than localhost.
+func moveHostname(node *Node) string {
+	if node.failoverHostname != "" {
+		return node.failoverHostname
+	}
+	if _, err := netip.ParseAddr(node.host.Name); err == nil || node.host.IsLocalhost() {
+		return ""
+	}
+	return node.host.Name
 }
 
 // nextMoveAddress returns the address after last in addresses, wrapping and
@@ -877,14 +961,14 @@ func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.
 func nextMoveAddress(addresses []string, last, current string) string {
 	start := 0
 	for i, address := range addresses {
-		if sameIPLiteral(address, last) {
+		if sameAddressValue(address, last) {
 			start = i + 1
 			break
 		}
 	}
 	for i := range addresses {
 		address := addresses[(start+i)%len(addresses)]
-		if !sameIPLiteral(address, current) {
+		if !sameAddressValue(address, current) {
 			return address
 		}
 	}
@@ -899,15 +983,6 @@ func moveTimeout(policy *ClientPolicy) time.Duration {
 		timeout = half
 	}
 	return timeout
-}
-
-func sameIPLiteral(left, right string) bool {
-	if left == right {
-		return true
-	}
-	leftIP := net.ParseIP(left)
-	rightIP := net.ParseIP(right)
-	return leftIP != nil && rightIP != nil && leftIP.Equal(rightIP)
 }
 
 func (clstr *Cluster) peerExists(peers *peers, peer *peer) bool {
@@ -1061,7 +1136,7 @@ func (seed seedTarget) String() string {
 func discoverSeedIPs(seeds []*Host) []seedTarget {
 	var res []seedTarget
 	for _, seed := range seeds {
-		if net.ParseIP(seed.Name) != nil {
+		if _, err := netip.ParseAddr(seed.Name); err == nil {
 			host := *seed
 			res = append(res, seedTarget{host: &host})
 			continue

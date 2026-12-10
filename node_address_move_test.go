@@ -782,6 +782,41 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(nodeNamed(opened, nodeB).failoverHostname).To(gm.Equal(hostB))
 		})
 
+		gg.It("keeps the TLS name and connects to the new address of a moved node", func() {
+			const tlsName = "node-a.example.com"
+			hostname := registerHostname("tls", first, second)
+			port := freePortOn(first, second)
+			live := startServer(first, port, nodeA)
+			opened := connectWith(hostname, port, 500*time.Millisecond, time.Hour)
+			old := nodeNamed(opened, nodeA)
+			gm.Expect(old).ToNot(gm.BeNil())
+			old.host.TLSName = tlsName
+
+			startServer(second, port, nodeA)
+			live.close()
+			failTends(opened, old, 1, moveFailedTends-1)
+			_ = opened.cluster.tend()
+
+			moved := nodeNamed(opened, nodeA)
+			gm.Expect(moved).ToNot(gm.BeIdenticalTo(old), "the node should be replaced")
+			gm.Expect(moved.GetHost().Name).To(gm.Equal(second.String()), "the moved node reports its new IP")
+			gm.Expect(moved.GetHost().TLSName).To(gm.Equal(tlsName))
+			gm.Expect(moved.dialHost().Name).To(gm.Equal(second.String()))
+			gm.Expect(moved.dialHost().TLSName).To(gm.Equal(tlsName), "the new address keeps the node's TLS name")
+			gm.Expect(moved.failoverHostname).To(gm.Equal(hostname), "the moved node can move again")
+
+			gm.Expect(nodeOwnsPartitions(opened, nodeA, second)).To(gm.BeTrue(), "every master partition routes to the moved node")
+			conn, err := moved.newConnection(true)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			defer conn.Close()
+			remote := conn.conn.RemoteAddr().(*net.TCPAddr)
+			gm.Expect(remote.IP.String()).To(gm.Equal(second.String()), "new connections reach the new address")
+			gm.Expect(remote.Port).To(gm.Equal(port))
+			record, err := opened.Get(nil, mustKey(namespace, "set", 1))
+			gm.Expect(err).ToNot(gm.HaveOccurred(), "a command succeeds through the moved node")
+			gm.Expect(record).ToNot(gm.BeNil())
+		})
+
 		gg.It("does not replace a node with itself when its hostname still resolves only to the failed address", func() {
 			hostname := registerHostname("same", first)
 			port := freePortOn(first, second)
@@ -844,6 +879,61 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(lookupCount("localhost")).To(gm.Equal(lookups))
 		})
 
+		gg.It("moves a node joined by the hostname it advertises and keeps reporting that hostname", func() {
+			lan := nonLoopbackIPv4()
+			if lan == nil {
+				gg.Skip("no non-loopback IPv4 address to bind")
+			}
+			if !canBindIP(net.IPv6loopback) {
+				gg.Skip("::1 cannot be bound locally")
+			}
+			// The load balancer check dials the advertised hostname through the system resolver.
+			const advertised = "node-a.localhost"
+			resolved, err := origLookup(advertised)
+			if err != nil || !slices.Contains(resolved, first.String()) || !slices.Contains(resolved, net.IPv6loopback.String()) {
+				gg.Skip(advertised + " does not resolve to 127.0.0.1 and ::1")
+			}
+			setAddresses(advertised, first, net.IPv6loopback)
+			balancer := registerHostname("balancer", lan)
+			port := freePortOn(first, net.IPv6loopback, lan)
+			startServer(lan, port, nodeA).advertiseService(net.JoinHostPort(advertised, strconv.Itoa(port)))
+			onFirst := startServer(first, port, nodeA)
+			onIPv6 := startServer(net.IPv6loopback, port, nodeA)
+
+			opened := connectWith(balancer, port, 500*time.Millisecond, time.Hour)
+			old := nodeNamed(opened, nodeA)
+			gm.Expect(old).ToNot(gm.BeNil())
+			gm.Expect(old.GetHost().Name).To(gm.Equal(advertised))
+			gm.Expect(old.failoverHostname).To(gm.BeEmpty())
+
+			pinned, other := onFirst, net.IPv6loopback
+			if net.ParseIP(old.dialHost().Name).Equal(net.IPv6loopback) {
+				pinned, other = onIPv6, first
+			}
+			balancerLookups := lookupCount(balancer)
+			pinned.close()
+			failTends(opened, old, 1, moveFailedTends-1)
+			_ = opened.cluster.tend()
+
+			moved := nodeNamed(opened, nodeA)
+			gm.Expect(moved).ToNot(gm.BeIdenticalTo(old), "the node should be replaced")
+			gm.Expect(old.IsActive()).To(gm.BeFalse())
+			gm.Expect(moved.GetHost()).To(gm.Equal(old.GetHost()), "the moved node keeps reporting its advertised hostname")
+			gm.Expect(net.ParseIP(moved.dialHost().Name).Equal(other)).To(gm.BeTrue(), "the moved node dials %s, want %s", moved.dialHost(), other)
+			gm.Expect(lookupCount(balancer)).To(gm.Equal(balancerLookups), "the balancer hostname is not looked up")
+
+			conn, err := moved.newConnection(true)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			defer conn.Close()
+			gm.Expect(conn.conn.RemoteAddr().(*net.TCPAddr).IP.Equal(other)).To(gm.BeTrue(), "new connections reach the live address")
+			partitions := opened.cluster.getPartitions()[namespace]
+			gm.Expect(partitions).ToNot(gm.BeNil())
+			gm.Expect(partitions.Replicas[0]).To(gm.HaveEach(gm.BeIdenticalTo(moved)), "every master partition routes to the moved node")
+			record, err := opened.Get(nil, mustKey(namespace, "set", 1))
+			gm.Expect(err).ToNot(gm.HaveOccurred(), "a command succeeds through the moved node")
+			gm.Expect(record).ToNot(gm.BeNil())
+		})
+
 		gg.It("looks up the hostname on the tend goroutine", func() {
 			const delay = 300 * time.Millisecond
 			hostname := registerHostname("slow", first, second)
@@ -900,19 +990,37 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			return hung
 		}
 
-		gg.It("connects only to the first address when it answers", func() {
+		gg.It("validates on the connection that won the race and pins the peer to that address", func() {
 			cluster := openCluster(2*time.Second, time.Hour)
 			live := startServer(first, port, nodeB)
 			other := startServer(second, port, nodeB)
 
-			nv, err, _ := validate(cluster, registerHostname("first", first, second))
+			nv, err, _ := validate(cluster, registerHostname("reuse", first, second))
 
 			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(nv.name).To(gm.Equal(nodeB))
 			gm.Expect(nv.primaryHost.Name).To(gm.Equal(first.String()))
+			gm.Expect(nv.connectHost.Name).To(gm.Equal(first.String()))
+			gm.Expect(nv.connectHost.Port).To(gm.Equal(port))
 			accepts, _ := live.acceptStats()
-			gm.Expect(accepts).To(gm.Equal(2), "one probe and one validation connection")
+			gm.Expect(accepts).To(gm.Equal(1), "the winning connection is validated, not dialed again")
 			accepts, _ = other.acceptStats()
 			gm.Expect(accepts).To(gm.Equal(0))
+		})
+
+		gg.It("joins a peer whose login outlasts the tend interval but not LoginTimeout", func() {
+			const interval = 200 * time.Millisecond
+			seed := startServer(first, freePortOn(first), nodeA)
+			cluster := connectAsUser(first.String(), seed.port(), 2*time.Second, interval, 2*time.Second).cluster
+			live := startServer(first, port, nodeB)
+			live.setLoginDelay(3 * interval)
+
+			nv, err, elapsed := validate(cluster, registerHostname("slowlogin", first, second))
+
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(nv.name).To(gm.Equal(nodeB))
+			gm.Expect(nv.connectHost.Name).To(gm.Equal(first.String()))
+			gm.Expect(elapsed).To(gm.BeNumerically(">=", 3*interval), "login keeps LoginTimeout, not the tend interval")
 		})
 
 		gg.It("starts the next address after the stagger delay when an address hangs", func() {
@@ -1111,6 +1219,177 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 			gm.Expect(replacement.host.Port).To(gm.Equal(replaced.port()))
 		})
 	})
+
+	gg.Context("last valid address of a peer hostname", func() {
+		var (
+			seedPort int
+			peerPort int
+			seed     *stubNodeServer
+			hostB    string
+		)
+
+		// joinBOnSecond opens a client whose seed advertises node B by
+		// hostname while B answers only on the second address, so the tend
+		// adds B there.
+		joinBOnSecond := func() (*Client, *stubNodeServer) {
+			seedPort = freePortOn(first)
+			peerPort = freePortOn(first, second)
+			seed = startServer(first, seedPort, nodeA)
+			hostB = registerHostname("rejoin", first, second)
+			seed.setPeers("1,3000,[[" + nodeB + ",,[" + hostB + ":" + strconv.Itoa(peerPort) + "]]]")
+			bOnSecond := startServer(second, peerPort, nodeB)
+
+			opened := connectWith(first.String(), seedPort, 2*time.Second, time.Hour)
+			gm.Eventually(func() bool { return nodeOnAddress(opened, nodeB, second) }, 5*time.Second, 5*time.Millisecond).Should(gm.BeTrue())
+			return opened, bOnSecond
+		}
+
+		// validateB validates node B's hostname as the tend does for a new peer.
+		validateB := func(opened *Client, ps *peers) *peer {
+			candidate := &peer{nodeName: nodeB, hosts: []*Host{NewHost(hostB, peerPort)}}
+			opened.cluster.validatePeer(ps, candidate)
+			return candidate
+		}
+
+		gg.It("validates a peer on the address it last joined on before the first address the resolver returns", func() {
+			opened, _ := joinBOnSecond()
+			bOnFirst := startServer(first, peerPort, nodeB)
+
+			candidate := validateB(opened, newPeers(4, 4))
+
+			gm.Expect(candidate.validated).ToNot(gm.BeNil())
+			gm.Expect(candidate.validated.connectHost.Name).To(gm.Equal(second.String()), "the resolver lists the first address first")
+			accepts, _ := bOnFirst.acceptStats()
+			gm.Expect(accepts).To(gm.Equal(0), "the resolver's first address was not dialed")
+		})
+
+		gg.It("falls back to another address when the last valid one no longer answers and tries the new one first next time", func() {
+			opened, bOnSecond := joinBOnSecond()
+			bOnSecond.close()
+			startServer(first, peerPort, nodeB)
+
+			ps := newPeers(4, 4)
+			candidate := validateB(opened, ps)
+			gm.Expect(candidate.validated).ToNot(gm.BeNil(), "falls back past the last valid address that no longer answers")
+			gm.Expect(candidate.validated.connectHost.Name).To(gm.Equal(first.String()))
+			added := opened.cluster.addValidatedPeers(ps, []*peer{candidate})
+			gm.Expect(added).To(gm.HaveLen(1))
+			defer added[0].Close()
+
+			bBackOnSecond := startServer(second, peerPort, nodeB)
+			setAddresses(hostB, second, first)
+			rejoined := validateB(opened, newPeers(4, 4))
+
+			gm.Expect(rejoined.validated).ToNot(gm.BeNil())
+			gm.Expect(rejoined.validated.connectHost.Name).To(gm.Equal(first.String()), "the address B rejoined on is now the last valid one")
+			accepts, _ := bBackOnSecond.acceptStats()
+			gm.Expect(accepts).To(gm.Equal(0), "the resolver's first address was not dialed")
+		})
+
+		gg.It("puts the address a node moved to first for its hostname", func() {
+			hostname := registerHostname("moved", first, second)
+			port := freePortOn(first, second)
+			live := startServer(first, port, nodeA)
+			opened := connectSeedOnly(hostname, port)
+
+			startServer(second, port, nodeA)
+			live.close()
+			gm.Eventually(func() bool { return nodeOnAddress(opened, nodeA, second) }, 10*time.Second, 5*time.Millisecond).Should(gm.BeTrue())
+
+			ordered := opened.cluster.lastValidAddressFirst([]*Host{NewHost(first.String(), port), NewHost(second.String(), port)}, NewHost(hostname, port))
+			gm.Expect(ordered[0].Name).To(gm.Equal(second.String()))
+			gm.Expect(ordered[1].Name).To(gm.Equal(first.String()))
+		})
+
+		gg.It("rejoins a peer on its new address after another node took the address it last joined on", func() {
+			opened, bOnSecond := joinBOnSecond()
+			seed.setPeers(fmt.Sprintf("2,3000,[[%s,,[%s:%d]],[%s,,[%s]]]",
+				nodeB, hostB, peerPort, nodeC, net.JoinHostPort(second.String(), strconv.Itoa(peerPort))))
+			generation := 1
+			tendWithNewPeersGeneration := func() {
+				generation++
+				seed.setPeersGeneration(generation)
+				_ = opened.cluster.tend()
+			}
+
+			bOnSecond.close()
+			startServer(second, peerPort, nodeC)
+			startServer(first, peerPort, nodeB)
+
+			for tend := 0; tend < 3 && nodeNamed(opened, nodeB) != nil; tend++ {
+				tendWithNewPeersGeneration()
+			}
+			gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeNil(), "B is removed once C answers on its address")
+			gm.Expect(nodeOnAddress(opened, nodeC, second)).To(gm.BeTrue(), "C joins on the address B left")
+
+			for range 3 {
+				tendWithNewPeersGeneration()
+			}
+			gm.Expect(nodeOnAddress(opened, nodeB, first)).To(gm.BeTrue(), "B rejoins through its hostname on its new address")
+			gm.Expect(nodeOnAddress(opened, nodeC, second)).To(gm.BeTrue(), "C stays on its address")
+		})
+
+		gg.It("does not prefer the address of a peer's hostname where another node answered", func() {
+			seedPort = freePortOn(first)
+			peerPort = freePortOn(first, second)
+			seed = startServer(first, seedPort, nodeA)
+			hostB = registerHostname("other", second, first)
+			seed.setPeers("1,3000,[[" + nodeB + ",,[" + hostB + ":" + strconv.Itoa(peerPort) + "]]]")
+			startServer(second, peerPort, nodeC)
+			startServer(first, peerPort, nodeB)
+
+			opened := connectWith(first.String(), seedPort, 2*time.Second, time.Hour)
+			gm.Eventually(func() bool { return nodeOnAddress(opened, nodeC, second) }, 5*time.Second, 5*time.Millisecond).Should(gm.BeTrue(), "C answers first on B's hostname and joins")
+			gm.Expect(nodeNamed(opened, nodeB)).To(gm.BeNil())
+
+			seed.setPeers(fmt.Sprintf("2,3000,[[%s,,[%s:%d]],[%s,,[%s]]]",
+				nodeB, hostB, peerPort, nodeC, net.JoinHostPort(second.String(), strconv.Itoa(peerPort))))
+			setAddresses(hostB, first, second)
+			for generation := 2; generation <= 4; generation++ {
+				seed.setPeersGeneration(generation)
+				_ = opened.cluster.tend()
+			}
+
+			gm.Expect(nodeOnAddress(opened, nodeB, first)).To(gm.BeTrue(), "B joins once the resolver lists its address first")
+			gm.Expect(nodeOnAddress(opened, nodeC, second)).To(gm.BeTrue(), "C stays on its address")
+		})
+	})
+
+	gg.DescribeTable("orders a peer hostname's addresses with the last valid one first",
+		func(last string, resolved []string, expected []string) {
+			cluster := &Cluster{}
+			hostname := NewHost("peer.example", 3000)
+			if last != "" {
+				cluster.rememberValidAddress(&nodeValidator{failoverHostname: hostname.Name, connectHost: NewHost(last, 3000)})
+			}
+			aliases := make([]*Host, len(resolved))
+			for i, address := range resolved {
+				aliases[i] = NewHost(address, 3000)
+			}
+
+			ordered := cluster.lastValidAddressFirst(aliases, hostname)
+
+			names := make([]string, len(ordered))
+			for i, alias := range ordered {
+				names[i] = alias.Name
+			}
+			gm.Expect(names).To(gm.Equal(expected))
+		},
+		gg.Entry("in resolver order when none is remembered", "", []string{"10.0.0.1", "10.0.0.2"}, []string{"10.0.0.1", "10.0.0.2"}),
+		gg.Entry("with the remembered one first and the rest in resolver order", "10.0.0.3", []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"}, []string{"10.0.0.3", "10.0.0.1", "10.0.0.2", "10.0.0.4"}),
+		gg.Entry("in resolver order when the remembered one no longer resolves", "10.0.0.9", []string{"10.0.0.1", "10.0.0.2"}, []string{"10.0.0.1", "10.0.0.2"}),
+		gg.Entry("matching an IPv6 address written another way", "2001:db8::0:1", []string{"2001:db8::2", "2001:db8::1"}, []string{"2001:db8::1", "2001:db8::2"}),
+	)
+
+	gg.It("remembers the last valid address under the hostname exactly as written", func() {
+		cluster := &Cluster{}
+		cluster.rememberValidAddress(&nodeValidator{failoverHostname: "peer.example", connectHost: NewHost("10.0.0.2", 3000)})
+		aliases := []*Host{NewHost("10.0.0.1", 3000), NewHost("10.0.0.2", 3000)}
+
+		gm.Expect(cluster.lastValidAddressFirst(aliases, NewHost("peer.example", 3000))[0].Name).To(gm.Equal("10.0.0.2"))
+		gm.Expect(cluster.lastValidAddressFirst(aliases, NewHost("PEER.example", 3000))[0].Name).To(gm.Equal("10.0.0.1"), "another letter case is another hostname")
+		gm.Expect(cluster.lastValidAddressFirst(aliases, NewHost("peer.example", 3001))[0].Name).To(gm.Equal("10.0.0.1"), "another port is another host")
+	})
 })
 
 // thirdAddress returns a local address other than first and second that can
@@ -1281,6 +1560,7 @@ type stubNodeServer struct {
 	conns            []net.Conn
 	silent           bool
 	silentAfterLogin bool
+	loginDelay       time.Duration
 	accepts          int
 	firstAccept      time.Time
 	hangs            []time.Duration
@@ -1371,6 +1651,13 @@ func (server *stubNodeServer) setSilent() {
 func (server *stubNodeServer) setSilentAfterLogin() {
 	server.mu.Lock()
 	server.silentAfterLogin = true
+	server.mu.Unlock()
+}
+
+// setLoginDelay makes the server wait delay before answering each login.
+func (server *stubNodeServer) setLoginDelay(delay time.Duration) {
+	server.mu.Lock()
+	server.loginDelay = delay
 	server.mu.Unlock()
 }
 
@@ -1474,6 +1761,7 @@ func (server *stubNodeServer) serveConnection(conn net.Conn) {
 	server.mu.Lock()
 	silent := server.silent
 	silentAfterLogin := server.silentAfterLogin
+	loginDelay := server.loginDelay
 	nodeName := server.nodeName
 	server.mu.Unlock()
 	if silent {
@@ -1493,6 +1781,7 @@ func (server *stubNodeServer) serveConnection(conn net.Conn) {
 		}
 
 		if header.Type == uint8(_MSG_TYPE) {
+			time.Sleep(loginDelay)
 			if _, err := conn.Write(stubLoginReply()); err != nil {
 				return
 			}

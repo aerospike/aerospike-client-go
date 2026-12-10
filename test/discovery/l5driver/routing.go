@@ -347,8 +347,9 @@ func connectedAddress(port int) *string {
 // to port. It stays on previous while a connection to it sent data within
 // window, so a node with connections to several IPs is reported off an IP
 // only once its traffic has left it. With no recent traffic it stays on
-// previous while a connection to it is open. It is nil when there is no
-// connection or the platform has no /proc.
+// previous while a connection to it is open, and with no connection at all it
+// stays on previous. It is nil before any connection or when the platform has
+// no /proc.
 func trafficAddress(port int, previous *string, window time.Duration) *string {
 	socketFDs := ownSocketFDs()
 	if len(socketFDs) == 0 {
@@ -376,7 +377,10 @@ func trafficAddress(port int, previous *string, window time.Duration) *string {
 	if previous != nil && open[*previous] > 0 {
 		return previous
 	}
-	return mostUsedAddress(open)
+	if address := mostUsedAddress(open); address != nil {
+		return address
+	}
+	return previous
 }
 
 // mostUsedAddress returns the address with the highest count, the lowest
