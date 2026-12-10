@@ -394,11 +394,13 @@ func (clstr *Cluster) tend() Error {
 		logger.Logger.Info("No nodes available; seeding...")
 		// The urgent refresh is for the next tend, so take this tend's seeds first.
 		seeds := clstr.seedSnapshot()
-		clstr.seedRefresher.requestUrgentRefresh()
+		if len(nodes) == 0 {
+			clstr.seedRefresher.requestUrgentRefresh()
+		}
 		if newNodesFound, err := clstr.seedNodes(seeds); !newNodesFound {
 			// Count this tend and run tend-mode discovery so a provider can
 			// refresh while the cluster stays empty. Thread-mode tendTick is a
-			// no-op, urgent already woke the loop.
+			// no-op, urgent already woke the loop when no node was left.
 			clstr.notifyClusterViewChanged()
 			clstr.tendCount++
 			clstr.seedRefresher.tendTick(clstr.tendCount)
@@ -422,8 +424,11 @@ func (clstr *Cluster) tend() Error {
 		clstr.moveFailedNode(peers, node, &partMap)
 	}
 
+	// A seed-only cluster does not discover peers.
+	seedOnlyCluster := clstr.clientPolicy.Load().SeedOnlyCluster
+
 	// Refresh peers when necessary.
-	if peers.genChanged.Get() || len(peers.peers()) != nodeCountBeforeTend {
+	if !seedOnlyCluster && (peers.genChanged.Get() || len(peers.peers()) != nodeCountBeforeTend) {
 		// Refresh peers for all nodes that responded the first time even if only one node's peers changed.
 		peers.refreshCount.Set(0)
 
@@ -457,7 +462,7 @@ func (clstr *Cluster) tend() Error {
 		}
 	})
 
-	if peers.genChanged.Get() {
+	if peers.genChanged.Get() || seedOnlyCluster {
 		clstr.findNodesToRemove(peers)
 	}
 
@@ -1150,11 +1155,7 @@ func (clstr *Cluster) addAlias(host *Host, node *Node) {
 
 func (clstr *Cluster) findNodesToRemove(peers *peers) {
 	refreshCount := peers.refreshCount.Get()
-
-	if clstr.clientPolicy.Load().SeedOnlyCluster {
-		// Don't remove any node even if its bad or inactive.
-		return
-	}
+	seedOnlyCluster := clstr.clientPolicy.Load().SeedOnlyCluster
 
 	nodes := clstr.GetNodes()
 	var numberOfOrphans int64
@@ -1167,6 +1168,11 @@ func (clstr *Cluster) findNodesToRemove(peers *peers) {
 			if !peers.containsNodeToRemove(node) {
 				peers.addNodesToRemove(node)
 			}
+			continue
+		}
+
+		// A seed-only cluster keeps a seed that fails.
+		if seedOnlyCluster {
 			continue
 		}
 
