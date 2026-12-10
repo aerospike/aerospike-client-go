@@ -41,6 +41,7 @@ import (
 // calls it received. A nil results entry reports scriptedError. When blockOn
 // is set, every call after the first waits on it.
 type scriptedSeedProvider struct {
+	SeedCandidateProviderDefaults
 	results  [][]*Host
 	periodic bool
 	deadline bool
@@ -95,6 +96,7 @@ func periodicDeadlineProvider(results ...[]*Host) *scriptedSeedProvider {
 // waitUntilStarted returns after that call has begun, so a test can prove
 // start returned while the lookup was still in flight.
 type gatedSeedProvider struct {
+	SeedCandidateProviderDefaults
 	begin   chan struct{}
 	release chan struct{}
 	hosts   []*Host
@@ -1954,6 +1956,7 @@ var _ = gg.Describe("Seed refresher", gg.Label("discovery"), func() {
 // Its Close cancels the in-flight request, as a well-behaved provider's
 // cleanup does.
 type hangingSeedProvider struct {
+	SeedCandidateProviderDefaults
 	endpoint string
 	ctx      context.Context
 	cancel   context.CancelFunc
@@ -1996,6 +1999,7 @@ func (provider *hangingSeedProvider) Close() error {
 // overlapSeedProvider blocks every refresh until release closes and records
 // whether Close ran while a refresh was still in flight.
 type overlapSeedProvider struct {
+	SeedCandidateProviderDefaults
 	release    chan struct{}
 	inFlight   atomic.Bool
 	overlapped atomic.Bool
@@ -2020,7 +2024,9 @@ func (provider *overlapSeedProvider) Close() error {
 	return nil
 }
 
-type panickingSeedProvider struct{}
+type panickingSeedProvider struct {
+	SeedCandidateProviderDefaults
+}
 
 func (panickingSeedProvider) RefreshSeedCandidates(*SeedCandidateContext) ([]*Host, error) {
 	panic("provider failure")
@@ -2030,6 +2036,7 @@ func (panickingSeedProvider) SupportsDeadline() bool     { return true }
 
 // panickingAfterSeedProvider succeeds after times, then panics on every later call.
 type panickingAfterSeedProvider struct {
+	SeedCandidateProviderDefaults
 	hosts    []*Host
 	after    int64
 	periodic bool

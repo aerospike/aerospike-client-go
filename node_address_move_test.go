@@ -1285,6 +1285,8 @@ type stubNodeServer struct {
 	firstAccept      time.Time
 	hangs            []time.Duration
 	nodeTurns        []string
+	clusterNames     []string
+	answerDelays     []time.Duration
 	alternatePeers   string
 	peersGeneration  string
 	service          string
@@ -1389,6 +1391,21 @@ func (server *stubNodeServer) answerNodeInTurn(names ...string) {
 	server.mu.Unlock()
 }
 
+// answerClusterNameInTurn makes the cluster-name requests report names in
+// order, the last one from then on.
+func (server *stubNodeServer) answerClusterNameInTurn(names ...string) {
+	server.mu.Lock()
+	server.clusterNames = names
+	server.mu.Unlock()
+}
+
+// delayAnswers delays the first answer of the next connections, in order.
+func (server *stubNodeServer) delayAnswers(delays ...time.Duration) {
+	server.mu.Lock()
+	server.answerDelays = delays
+	server.mu.Unlock()
+}
+
 func (server *stubNodeServer) close() {
 	server.listener.Close()
 	server.mu.Lock()
@@ -1412,8 +1429,16 @@ func (server *stubNodeServer) serve() {
 			server.firstAccept = time.Now()
 		}
 		server.accepts++
+		var delay time.Duration
+		if len(server.answerDelays) > 0 {
+			delay = server.answerDelays[0]
+			server.answerDelays = server.answerDelays[1:]
+		}
 		server.mu.Unlock()
-		go server.serveConnection(conn)
+		go func() {
+			time.Sleep(delay)
+			server.serveConnection(conn)
+		}()
 	}
 }
 
@@ -1551,6 +1576,17 @@ func (server *stubNodeServer) infoValue(command, peers, replicas, nodeName strin
 		return generation, true
 	case "build":
 		return "8.1.0.0", true
+	case "cluster-name":
+		server.mu.Lock()
+		defer server.mu.Unlock()
+		if len(server.clusterNames) == 0 {
+			return "", false
+		}
+		name := server.clusterNames[0]
+		if len(server.clusterNames) > 1 {
+			server.clusterNames = server.clusterNames[1:]
+		}
+		return name, true
 	case "replicas":
 		return replicas, true
 	case "peers-clear-std":

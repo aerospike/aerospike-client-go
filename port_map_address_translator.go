@@ -70,6 +70,7 @@ type hostAndPort struct {
 }
 
 type portMapAddressTranslator struct {
+	AddressTranslatorDefaults
 	endpointTargets map[hostAndPort]Host
 	nodeTargets     map[string]Host
 }

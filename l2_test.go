@@ -316,6 +316,7 @@ const (
 
 // l2SingleAddressTranslator maps every endpoint to target. One-caller fake for N-18 custom.
 type l2SingleAddressTranslator struct {
+	as.AddressTranslatorDefaults
 	target as.Host
 }
 
@@ -1086,6 +1087,7 @@ const (
 // closes. Call number slowCall, when set, takes slowFor, or blocks until
 // unblock when slowFor is zero.
 type l2CountingSeedProvider struct {
+	as.SeedCandidateProviderDefaults
 	seeds    []*as.Host
 	slowCall int32
 	slowFor  time.Duration

@@ -71,36 +71,69 @@ type Endpoint struct {
 // Translate runs on the tend goroutine once per advertised address and must be
 // in-memory only: no locks, no I/O. Returning ok false is a miss, and so is a
 // returned port outside 1-65535. ClientPolicy.TranslationOnMiss decides what
-// happens on a miss. A translator may additionally implement
-// ClusterViewChangeObserver.
+// happens on a miss.
 //
-// A translator that holds resources implements io.Closer. The client calls Close
-// once, after its last call to the translator has returned. That happens when the
-// client closes, when client creation fails, or when the client rejects the
-// configuration file that named the translator. In the last case the translator was
-// never used and the client keeps running. An error or panic from Close is
-// logged. A Close without an error result is never called; declare
-// var _ io.Closer = (*myTranslator)(nil) so the build checks the signature.
+// A translator embeds AddressTranslatorDefaults by value, not as a pointer,
+// and overrides only the optional methods it needs.
 type AddressTranslator interface {
 	Translate(advertised Endpoint) (translated Host, ok bool)
+
+	// OnClusterViewChanged is optional. Use it to drop cached mappings.
+	ClusterViewChangeObserver
+
+	// Close is optional. The client calls it once, after its last call to the
+	// translator: on client close, on a failed client creation, or when it
+	// rejects the configuration file naming the translator, which then was
+	// never used. Errors and panics are logged.
+	io.Closer
+
+	mustEmbedAddressTranslatorDefaults()
 }
 
-// ClusterViewChangeObserver is an optional interface for AddressTranslator
-// implementations to invalidate cached state when the cluster view changes.
+// AddressTranslatorDefaults supplies the optional AddressTranslator methods.
+type AddressTranslatorDefaults struct{}
+
+// OnClusterViewChanged does nothing.
+func (AddressTranslatorDefaults) OnClusterViewChanged(int64) {}
+
+// Close does nothing.
+func (AddressTranslatorDefaults) Close() error { return nil }
+
+func (AddressTranslatorDefaults) mustEmbedAddressTranslatorDefaults() {}
+
+// ClusterViewChangeObserver is notified when the cluster view changes.
 //
-// OnClusterViewChanged runs on the tend goroutine whenever the node set or an
-// advertised address changes, incrementing viewChange by 1. It must not block or
-// perform I/O. Declare var _ aerospike.ClusterViewChangeObserver =
-// (*myTranslator)(nil) so the build checks the method.
+// OnClusterViewChanged runs on the tend goroutine at most once per tend that
+// changes the node set or an advertised address; viewChange counts the calls.
+// The initial view is not reported. It must not block or perform I/O.
 type ClusterViewChangeObserver interface {
 	OnClusterViewChanged(viewChange int64)
 }
 
-// closeAddressTranslator closes a translator that implements io.Closer.
+// closeAddressTranslator closes the translator.
 func closeAddressTranslator(translator AddressTranslator) {
-	if closer, isCloser := translator.(io.Closer); isCloser {
-		closeDiscoveryPlugin(closer, "Address translator "+translatorDisplayName(translator))
+	if translator == nil {
+		return
 	}
+	closeDiscoveryPlugin(translator, "Address translator "+translatorDisplayName(translator))
+}
+
+// requireTranslatorDefaultsEmbeddedByValue rejects a translator that embeds AddressTranslatorDefaults as a nil pointer.
+func requireTranslatorDefaultsEmbeddedByValue(translator AddressTranslator) Error {
+	if translator == nil || defaultsReachable(translator.mustEmbedAddressTranslatorDefaults) {
+		return nil
+	}
+	return newError(types.PARAMETER_ERROR, "Address translator "+translatorDisplayName(translator)+" embeds AddressTranslatorDefaults as a nil pointer, embed it by value")
+}
+
+// isBuiltInTranslator reports whether translator ships with the client. Built-in
+// translators skip view tracking.
+func isBuiltInTranslator(translator AddressTranslator) bool {
+	switch translator.(type) {
+	case staticMapAddressTranslator, portMapAddressTranslator, passThroughAddressTranslator:
+		return true
+	}
+	return false
 }
 
 // translatorDisplayName names a translator in logs and errors.

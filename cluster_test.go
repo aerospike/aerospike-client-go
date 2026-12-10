@@ -17,7 +17,9 @@ package aerospike
 import (
 	"crypto/tls"
 	"fmt"
+	"maps"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"io"
@@ -158,28 +160,10 @@ var _ = gg.Describe("Translation collision detection", gg.Label("discovery"), fu
 	)
 })
 
-type countingViewObserver struct {
-	staticMapAddressTranslator
-	notifications atomic.Int64
-	lastViewCount atomic.Int64
-}
-
-func (observer *countingViewObserver) OnClusterViewChanged(viewChange int64) {
-	observer.notifications.Add(1)
-	observer.lastViewCount.Store(viewChange)
-}
-
-type panickingViewObserver struct {
-	passThroughAddressTranslator
-}
-
-func (panickingViewObserver) OnClusterViewChanged(int64) {
-	panic("observer failure")
-}
-
 // nodeNameViewTranslator sends every advertised address of a node to that
 // node's fake server, and counts view change notifications.
 type nodeNameViewTranslator struct {
+	AddressTranslatorDefaults
 	servers       map[string]*Host
 	notifications atomic.Int64
 }
@@ -196,6 +180,154 @@ func (translator *nodeNameViewTranslator) OnClusterViewChanged(int64) {
 	translator.notifications.Add(1)
 }
 
+// viewRecorder routes each node's addresses to its server and records every
+// view change with the client's view at that moment.
+type viewRecorder struct {
+	AddressTranslatorDefaults
+	cluster atomic.Pointer[Cluster]
+
+	mu      sync.Mutex
+	servers map[string]*Host
+	changes []recordedView
+	panics  bool
+}
+
+// recordedView is one view change: its counter and each node's address.
+type recordedView struct {
+	count int64
+	view  map[string]string
+}
+
+func (recorder *viewRecorder) route(nodeName string, server *Host) {
+	recorder.mu.Lock()
+	recorder.servers[nodeName] = server
+	recorder.mu.Unlock()
+}
+
+func (recorder *viewRecorder) Translate(advertised Endpoint) (Host, bool) {
+	recorder.mu.Lock()
+	server, known := recorder.servers[advertised.NodeName]
+	recorder.mu.Unlock()
+	if !known {
+		return Host{}, false
+	}
+	return *server, true
+}
+
+func (recorder *viewRecorder) OnClusterViewChanged(viewChange int64) {
+	view := clusterView(recorder.cluster.Load())
+	recorder.mu.Lock()
+	recorder.changes = append(recorder.changes, recordedView{count: viewChange, view: view})
+	panics := recorder.panics
+	recorder.mu.Unlock()
+	if panics {
+		panic("observer failure")
+	}
+}
+
+func (recorder *viewRecorder) recorded() []recordedView {
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	return slices.Clone(recorder.changes)
+}
+
+// clusterView maps each node of cluster to the address the client reaches it on.
+func clusterView(cluster *Cluster) map[string]string {
+	view := map[string]string{}
+	if cluster == nil {
+		return view
+	}
+	for _, node := range cluster.GetNodes() {
+		host := node.GetHost()
+		view[node.GetName()] = net.JoinHostPort(host.Name, strconv.Itoa(host.Port))
+	}
+	return view
+}
+
+// viewCluster runs stub nodes that advertise each other at the addresses in
+// advertised.
+type viewCluster struct {
+	ip          net.IP
+	recorder    *viewRecorder
+	servers     map[string]*stubNodeServer
+	advertised  map[string]string
+	defaultPort int
+	generation  int
+	client      *Client
+}
+
+func newViewCluster(ip net.IP) *viewCluster {
+	return &viewCluster{
+		ip:          ip,
+		recorder:    &viewRecorder{servers: map[string]*Host{}},
+		servers:     map[string]*stubNodeServer{},
+		advertised:  map[string]string{},
+		defaultPort: 3000,
+	}
+}
+
+// start runs node nodeName on a free port and advertises it at advertised.
+func (vc *viewCluster) start(nodeName, advertised string) *stubNodeServer {
+	return vc.startOn(0, nodeName, advertised)
+}
+
+func (vc *viewCluster) startOn(port int, nodeName, advertised string) *stubNodeServer {
+	server, err := newStubNodeServer(vc.ip, port, nodeName)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+	gg.DeferCleanup(server.close)
+	server.setOwnsPartitions(false)
+	vc.servers[nodeName] = server
+	vc.advertised[nodeName] = advertised
+	vc.recorder.route(nodeName, NewHost(vc.ip.String(), server.port()))
+	return server
+}
+
+// publish gives every node a new peers generation listing the others.
+func (vc *viewCluster) publish() {
+	vc.generation++
+	names := slices.Sorted(maps.Keys(vc.advertised))
+	for name, server := range vc.servers {
+		var entries []string
+		for _, other := range names {
+			if other != name {
+				entries = append(entries, "["+other+",,["+vc.advertised[other]+"]]")
+			}
+		}
+		server.setPeers(fmt.Sprintf("%d,%d,[%s]", vc.generation, vc.defaultPort, strings.Join(entries, ",")))
+		server.setPeersGeneration(vc.generation)
+	}
+}
+
+// open connects a client to the named seeds. A nil policy tends only on
+// demand.
+func (vc *viewCluster) open(policy *ClientPolicy, seeds ...string) *Client {
+	if policy == nil {
+		policy = NewClientPolicy()
+		policy.Timeout = time.Second
+		policy.TendInterval = time.Hour
+	}
+	policy.AddressTranslator = vc.recorder
+	var hosts []*Host
+	for _, seed := range seeds {
+		hosts = append(hosts, NewHost(vc.ip.String(), vc.servers[seed].port()))
+	}
+	client, err := NewClientWithPolicyAndHost(policy, hosts...)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+	gg.DeferCleanup(client.Close)
+	vc.recorder.cluster.Store(client.cluster)
+	vc.client = client
+	return client
+}
+
+// view is the cluster view with each named node on its current server.
+func (vc *viewCluster) view(nodeNames ...string) map[string]string {
+	view := map[string]string{}
+	for _, name := range nodeNames {
+		view[name] = net.JoinHostPort(vc.ip.String(), strconv.Itoa(vc.servers[name].port()))
+	}
+	return view
+}
+
 var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), func() {
 
 	const viewNameA, viewNameB = "BB9A000000000001", "BB9B000000000001"
@@ -206,47 +338,22 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		}
 	}
 
-	newClusterWithNodes := func(observer ClusterViewChangeObserver, nodes ...*Node) *Cluster {
-		cluster := &Cluster{viewChangeObserver: observer, translatorName: "static-map"}
-		cluster.nodes.Set(nodes)
-		return cluster
-	}
+	gg.It("tracks cluster view changes for a custom translator, not for a built-in one", func() {
+		observerFor := func(translator AddressTranslator) ClusterViewChangeObserver {
+			cluster := &Cluster{}
+			cluster.setAddressTranslator(&ClientPolicy{AddressTranslator: translator})
+			return cluster.viewChangeObserver
+		}
+		portMap, err := NewPortMapAddressTranslator(map[string]string{})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
 
-	gg.It("skips the initial view and fires once per later change", func() {
-		observer := &countingViewObserver{}
-		nodeA := &Node{name: "A", host: NewHost("10.0.0.1", 3000)}
-		cluster := newClusterWithNodes(observer, nodeA)
+		gm.Expect(observerFor(nil)).To(gm.BeNil())
+		gm.Expect(observerFor(NewStaticMapAddressTranslator(nil))).To(gm.BeNil())
+		gm.Expect(observerFor(NewPassThroughAddressTranslator())).To(gm.BeNil())
+		gm.Expect(observerFor(portMap)).To(gm.BeNil())
 
-		cluster.notifyClusterViewChanged()
-		gm.Expect(observer.notifications.Load()).To(gm.BeZero())
-
-		cluster.notifyClusterViewChanged()
-		gm.Expect(observer.notifications.Load()).To(gm.BeZero())
-
-		nodeB := &Node{name: "B", host: NewHost("10.0.0.2", 3000)}
-		cluster.nodes.Set([]*Node{nodeA, nodeB})
-		cluster.notifyClusterViewChanged()
-		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(1)))
-		gm.Expect(observer.lastViewCount.Load()).To(gm.Equal(int64(1)))
-
-		nodeB.host = NewHost("10.0.0.9", 3000)
-		cluster.notifyClusterViewChanged()
-		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(2)))
-		gm.Expect(observer.lastViewCount.Load()).To(gm.Equal(int64(2)))
-	})
-
-	gg.It("fires when a node is replaced by a new node with the same name and address", func() {
-		observer := &countingViewObserver{}
-		nodeA := &Node{name: "A", host: NewHost("10.0.0.1", 3000)}
-		cluster := newClusterWithNodes(observer, nodeA)
-		cluster.notifyClusterViewChanged()
-
-		cluster.nodes.Set([]*Node{{name: "A", host: NewHost("10.0.0.1", 3000)}})
-		cluster.notifyClusterViewChanged()
-		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(1)))
-
-		cluster.notifyClusterViewChanged()
-		gm.Expect(observer.notifications.Load()).To(gm.Equal(int64(1)), "an unchanged view must not fire again")
+		defaultsOnly := fixedAddressTranslator{}
+		gm.Expect(observerFor(defaultsOnly)).To(gm.Equal(defaultsOnly))
 	})
 
 	// openTwoNodeViewClient starts nodes A and B on fake servers, with A's peers
@@ -397,12 +504,249 @@ var _ = gg.Describe("Cluster view change notification", gg.Label("discovery"), f
 		gm.Consistently(translator.notifications.Load, "300ms", "20ms").Should(gm.Equal(int64(1)))
 	})
 
-	gg.It("survives a panicking observer", func() {
-		cluster := newClusterWithNodes(panickingViewObserver{}, &Node{name: "A", host: NewHost("10.0.0.1", 3000)})
+	gg.DescribeTable("compares advertised host lists by address and port, the default port filling a missing one",
+		func(left string, leftDefaultPort int, right string, rightDefaultPort int, same bool) {
+			gm.Expect(sameAdvertisedHosts([]byte(left), leftDefaultPort, []byte(right), rightDefaultPort)).To(gm.Equal(same))
+			gm.Expect(testing.AllocsPerRun(10, func() {
+				sameAdvertisedHosts([]byte(left), leftDefaultPort, []byte(right), rightDefaultPort)
+			})).To(gm.BeZero())
+		},
+		gg.Entry("the same list", "[10.0.0.2:3000,10.0.1.2:3000]", 3000, "[10.0.0.2:3000,10.0.1.2:3000]", 3000, true),
+		gg.Entry("a port written or left to the default", "[10.0.0.2:3000]", 3000, "[10.0.0.2]", 3000, true),
+		gg.Entry("an IPv6 port written or left to the default", "[[::1]:3000]", 3000, "[[::1]]", 3000, true),
+		gg.Entry("a written port when the default changes", "[10.0.0.2:3000]", 3000, "[10.0.0.2:3000]", 4000, true),
+		gg.Entry("a missing port when the default changes", "[10.0.0.2]", 3000, "[10.0.0.2]", 4000, false),
+		gg.Entry("another address", "[10.0.0.2:3000]", 3000, "[10.0.0.9:3000]", 3000, false),
+		gg.Entry("another IPv6 port", "[[::1]:3000]", 3000, "[[::1]:3001]", 3000, false),
+		gg.Entry("the same hosts in another order", "[a:3000,b:3000]", 3000, "[b:3000,a:3000]", 3000, false),
+		gg.Entry("one more host", "[a:3000]", 3000, "[a:3000,b:3000]", 3000, false),
+		gg.Entry("two empty lists", "[]", 3000, "[]", 3000, true),
+		gg.Entry("an emptied list", "[a:3000]", 3000, "[]", 3000, false),
+	)
 
-		cluster.notifyClusterViewChanged()
-		cluster.nodes.Set([]*Node{})
-		gm.Expect(cluster.notifyClusterViewChanged).ToNot(gm.Panic())
+	gg.Context("on a cluster of stub nodes", func() {
+		const viewNameC, viewNameD = "BB9C000000000001", "BB9D000000000001"
+		loopback := net.ParseIP("127.0.0.1")
+
+		// expectRecorded tends twice and checks everything recorded so far.
+		expectRecorded := func(vc *viewCluster, recorded ...recordedView) {
+			tendTwice(vc.client)
+			if len(recorded) == 0 {
+				gm.Expect(vc.recorder.recorded()).To(gm.BeEmpty())
+				return
+			}
+			gm.Expect(vc.recorder.recorded()).To(gm.Equal(recorded))
+		}
+
+		gg.It("reports each change to the cluster view once, with the new view", func() {
+			vc := newViewCluster(loopback)
+			vc.start(viewNameA, "10.0.0.1:3000")
+			vc.start(viewNameB, "10.0.0.2:3000")
+			vc.publish()
+			vc.open(nil, viewNameA)
+			gm.Expect(clusterView(vc.client.cluster)).To(gm.Equal(vc.view(viewNameA, viewNameB)))
+			expectRecorded(vc)
+
+			vc.publish()
+			expectRecorded(vc)
+
+			vc.start(viewNameC, "10.0.0.3")
+			vc.publish()
+			joined := recordedView{1, vc.view(viewNameA, viewNameB, viewNameC)}
+			expectRecorded(vc, joined)
+
+			vc.advertised[viewNameB] = "10.0.0.22:3000"
+			vc.publish()
+			advertised := recordedView{2, vc.view(viewNameA, viewNameB, viewNameC)}
+			expectRecorded(vc, joined, advertised)
+
+			vc.start(viewNameD, "10.0.0.4:3000")
+			vc.advertised[viewNameC] = "10.0.0.33"
+			vc.publish()
+			both := recordedView{3, vc.view(viewNameA, viewNameB, viewNameC, viewNameD)}
+			expectRecorded(vc, joined, advertised, both)
+
+			vc.servers[viewNameD].close()
+			delete(vc.advertised, viewNameD)
+			vc.publish()
+			left := recordedView{4, vc.view(viewNameA, viewNameB, viewNameC)}
+			expectRecorded(vc, joined, advertised, both, left)
+
+			vc.defaultPort = 4000
+			vc.publish()
+			expectRecorded(vc, joined, advertised, both, left, recordedView{5, vc.view(viewNameA, viewNameB, viewNameC)})
+		})
+
+		gg.It("reports the cluster going empty, and the node found again", func() {
+			vc := newViewCluster(loopback)
+			port := vc.start(viewNameA, "10.0.0.1:3000").port()
+			vc.publish()
+			vc.open(nil, viewNameA)
+			expectRecorded(vc)
+
+			vc.servers[viewNameA].close()
+			for range 10 {
+				if len(vc.client.GetNodes()) == 0 {
+					break
+				}
+				_ = vc.client.cluster.tend()
+			}
+			gm.Expect(vc.client.GetNodes()).To(gm.BeEmpty())
+			emptied := recordedView{1, map[string]string{}}
+			expectRecorded(vc, emptied)
+
+			vc.startOn(port, viewNameA, "10.0.0.1:3000")
+			vc.publish()
+			expectRecorded(vc, emptied, recordedView{2, vc.view(viewNameA)})
+		})
+
+		gg.It("reports a node replaced on a new address through the peers list", func() {
+			ip := nonLoopbackIPv4()
+			if ip == nil {
+				gg.Skip("needs a non-loopback IPv4 address: the client never replaces a node on a loopback address")
+			}
+			vc := newViewCluster(ip)
+			vc.start(viewNameA, "10.0.0.1:3000")
+			oldServer := vc.start(viewNameB, "10.0.0.2:3000")
+			vc.publish()
+			vc.open(nil, viewNameA)
+			expectRecorded(vc)
+			oldNode := nodeNamed(vc.client, viewNameB)
+
+			oldServer.close()
+			vc.start(viewNameB, "10.0.0.2:4000")
+			vc.publish()
+			expectRecorded(vc, recordedView{1, vc.view(viewNameA, viewNameB)})
+			gm.Expect(nodeNamed(vc.client, viewNameB)).ToNot(gm.BeIdenticalTo(oldNode))
+		})
+
+		gg.It("keeps tending and reporting after the observer panics", func() {
+			logs := captureWarnLogs()
+			vc := newViewCluster(loopback)
+			vc.recorder.panics = true
+			vc.start(viewNameA, "10.0.0.1:3000")
+			vc.start(viewNameB, "10.0.0.2:3000")
+			vc.publish()
+			vc.open(nil, viewNameA)
+			expectRecorded(vc)
+
+			vc.start(viewNameC, "10.0.0.3:3000")
+			vc.publish()
+			joined := recordedView{1, vc.view(viewNameA, viewNameB, viewNameC)}
+			expectRecorded(vc, joined)
+
+			vc.servers[viewNameC].close()
+			delete(vc.advertised, viewNameC)
+			vc.publish()
+			expectRecorded(vc, joined, recordedView{2, vc.view(viewNameA, viewNameB)})
+
+			failures := logs.linesNaming("OnClusterViewChanged failed")
+			gm.Expect(failures).To(gm.HaveLen(2))
+			for _, failure := range failures {
+				gm.Expect(failure).To(gm.ContainSubstring("viewRecorder"))
+				gm.Expect(failure).To(gm.ContainSubstring("observer failure"))
+			}
+		})
+
+		gg.It("does not tend periodically while a startup tend is still running", func() {
+			seed, err := newStubNodeServer(loopback, 0, viewNameA)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gg.DeferCleanup(seed.close)
+			seed.answerClusterNameInTurn("other", "view")
+			seed.delayAnswers(0, 300*time.Millisecond)
+			acceptedConnections := func() int {
+				accepted, _ := seed.acceptStats()
+				return accepted
+			}
+
+			policy := NewClientPolicy()
+			policy.ClusterName = "view"
+			policy.FailIfNotConnected = false
+			policy.Timeout = time.Second
+			policy.TendInterval = 10 * time.Millisecond
+			client, err := NewClientWithPolicyAndHost(policy, NewHost(loopback.String(), seed.port()))
+			gm.Expect(err).To(gm.MatchError(gm.ContainSubstring("expected cluster name")))
+			gm.Expect(client).ToNot(gm.BeNil())
+			gg.DeferCleanup(client.Close)
+
+			gm.Eventually(acceptedConnections, "100ms", "1ms").Should(gm.Equal(2))
+			gm.Consistently(acceptedConnections, "150ms", "5ms").Should(gm.Equal(2), "a periodic tend dialed the seed while the startup tend still waited on it")
+			gm.Eventually(func() int { return len(client.GetNodes()) }, "2s", "10ms").Should(gm.Equal(1))
+		})
+
+		gg.It("leaves no node in the partition table when closed during a startup tend", func() {
+			seed, err := newStubNodeServer(loopback, 0, viewNameA)
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gg.DeferCleanup(seed.close)
+			seed.answerClusterNameInTurn("other", "view")
+			seed.delayAnswers(0, 300*time.Millisecond)
+
+			policy := NewClientPolicy()
+			policy.ClusterName = "view"
+			policy.FailIfNotConnected = false
+			policy.Timeout = time.Second
+			client, err := NewClientWithPolicyAndHost(policy, NewHost(loopback.String(), seed.port()))
+			gm.Expect(err).To(gm.MatchError(gm.ContainSubstring("expected cluster name")))
+			gm.Eventually(func() int {
+				accepted, _ := seed.acceptStats()
+				return accepted
+			}, "100ms", "1ms").Should(gm.Equal(2))
+
+			client.Close()
+			// The release clears the table before it closes the translator.
+			gm.Eventually(client.cluster.translatorClosed.Get, "2s", "10ms").Should(gm.BeTrue())
+			gm.Expect(client.cluster.getPartitions()).To(gm.BeEmpty())
+		})
+
+		gg.It("reports a node the startup tend adds after the client is returned", func() {
+			vc := newViewCluster(loopback)
+			seed := vc.start(viewNameA, "10.0.0.1:3000")
+			seed.answerClusterNameInTurn("other", "view")
+			seed.delayAnswers(0, 20*time.Millisecond)
+			vc.publish()
+
+			policy := NewClientPolicy()
+			policy.ClusterName = "view"
+			policy.FailIfNotConnected = false
+			policy.Timeout = time.Second
+			policy.TendInterval = time.Hour
+			policy.AddressTranslator = vc.recorder
+			client, err := NewClientWithPolicyAndHost(policy, NewHost(loopback.String(), seed.port()))
+			gm.Expect(err).To(gm.MatchError(gm.ContainSubstring("expected cluster name")))
+			gm.Expect(client.GetNodes()).To(gm.BeEmpty())
+			gg.DeferCleanup(client.Close)
+			vc.recorder.cluster.Store(client.cluster)
+			vc.client = client
+
+			gm.Eventually(client.cluster.initTendsDone, "2s").Should(gm.BeClosed())
+			expectRecorded(vc, recordedView{1, vc.view(viewNameA)})
+		})
+
+		gg.It("reports a seed that joins a seed-only cluster late", func() {
+			vc := newViewCluster(loopback)
+			vc.start(viewNameA, "10.0.0.1:3000")
+			portB := freePortOn(loopback)
+			vc.publish()
+			policy := NewClientPolicy()
+			policy.Timeout = time.Second
+			policy.TendInterval = time.Hour
+			policy.SeedOnlyCluster = true
+			policy.AddressTranslator = vc.recorder
+			client, err := NewClientWithPolicyAndHost(policy, NewHost(loopback.String(), vc.servers[viewNameA].port()), NewHost(loopback.String(), portB))
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gg.DeferCleanup(client.Close)
+			vc.recorder.cluster.Store(client.cluster)
+			vc.client = client
+			expectRecorded(vc)
+
+			vc.startOn(portB, viewNameB, "10.0.0.2:3000")
+			vc.publish()
+			gm.Eventually(func() int {
+				_ = client.cluster.tend()
+				return len(client.GetNodes())
+			}, "2s", "10ms").Should(gm.Equal(2))
+			expectRecorded(vc, recordedView{1, vc.view(viewNameA, viewNameB)})
+		})
 	})
 })
 

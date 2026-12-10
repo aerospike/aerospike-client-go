@@ -409,6 +409,7 @@ func translateLatencyP99(name string, rounds [][]time.Duration) (time.Duration, 
 }
 
 type fixedAddressTranslator struct {
+	AddressTranslatorDefaults
 	host Host
 }
 
@@ -417,6 +418,7 @@ func (translator fixedAddressTranslator) Translate(Endpoint) (Host, bool) {
 }
 
 type spinningAddressTranslator struct {
+	AddressTranslatorDefaults
 	spin time.Duration
 }
 

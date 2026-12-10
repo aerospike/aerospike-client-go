@@ -16,7 +16,6 @@ package aerospike
 
 import (
 	"io"
-	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -121,10 +120,6 @@ type peerListParser struct {
 
 	// translatedHosts collects the current peer's hosts that translation changed.
 	translatedHosts map[*Host]bool
-
-	// advertisedHosts collects the current peer's hosts as host and port before
-	// translation.
-	advertisedHosts []string
 }
 
 func (p *peerListParser) generation() int64 {
@@ -220,44 +215,17 @@ func (p *peerListParser) readString() (string, Error) {
 }
 
 func (p *peerListParser) ParseHost(host string) (*Host, Error) {
-	ppos := -1
-	bpos := -1
-	for i := 0; i < len(host); i++ {
-		switch host[i] {
-		case ':':
-			ppos = i
-		case ']':
-			ppos = -1
-			bpos = i
-		}
-	}
+	addr, portText, hasPort := splitHost(host)
 
 	port := 0
 	if p.defPort != nil {
 		port = int(*p.defPort)
 	}
-	var err error
-	if ppos >= 0 {
-		portStr := host[ppos+1:]
-		port, err = strconv.Atoi(portStr)
-		if err != nil {
+	if hasPort {
+		var err error
+		if port, err = strconv.Atoi(portText); err != nil {
 			return nil, newErrorAndWrap(err, types.PARSE_ERROR, "Error Parsing the peers list")
 		}
-	}
-
-	var addr string
-	if bpos >= 0 {
-		addr = host[1:bpos]
-	} else {
-		if ppos >= 0 {
-			addr = host[:ppos]
-		} else {
-			addr = host
-		}
-	}
-
-	if p.cluster != nil && p.cluster.viewChangeObserver != nil {
-		p.advertisedHosts = append(p.advertisedHosts, net.JoinHostPort(addr, strconv.Itoa(port)))
 	}
 
 	changed := false
@@ -283,6 +251,31 @@ func (p *peerListParser) ParseHost(host string) (*Host, Error) {
 		p.translatedHosts[parsed] = true
 	}
 	return parsed, nil
+}
+
+// splitHost splits a peers-list host into its address, without brackets, and
+// its port text, if any.
+func splitHost[T string | []byte](host T) (address, port T, hasPort bool) {
+	portSeparator, bracketEnd := -1, -1
+	for i := 0; i < len(host); i++ {
+		switch host[i] {
+		case ':':
+			portSeparator = i
+		case ']':
+			portSeparator, bracketEnd = -1, i
+		}
+	}
+
+	address = host
+	if bracketEnd > 0 {
+		address = host[1:bracketEnd]
+	} else if portSeparator >= 0 {
+		address = host[:portSeparator]
+	}
+	if portSeparator >= 0 {
+		return address, host[portSeparator+1:], true
+	}
+	return address, port, false
 }
 
 // parseTranslationValue splits a translation map value into the host and port
@@ -377,13 +370,18 @@ func (p *peerListParser) readPeer() (*peer, Error) {
 	p.nodeName = nodeName
 	p.tlsName = tlsName
 	p.translatedHosts = nil
-	p.advertisedHosts = nil
-	if p.cluster != nil && p.cluster.viewChangeObserver != nil {
-		p.advertisedHosts = []string{}
-	}
+	hostsStart := p.pos
 	hostList, err := p.readHosts(tlsName)
 	if err != nil {
 		return nil, err
+	}
+	var advertised []byte
+	var defaultPort int
+	if p.cluster != nil && p.cluster.viewChangeObserver != nil {
+		advertised = p.buf[hostsStart:p.pos]
+		if p.defPort != nil {
+			defaultPort = int(*p.defPort)
+		}
 	}
 
 	if p.sourceList == SourceListAlternate && p.parsedHostCount == 0 {
@@ -394,7 +392,7 @@ func (p *peerListParser) readPeer() (*peer, Error) {
 		return nil, aeroerr
 	}
 
-	nodeData := &peer{nodeName: nodeName, tlsName: tlsName, hosts: hostList, translated: p.translatedHosts, advertised: p.advertisedHosts}
+	nodeData := &peer{nodeName: nodeName, tlsName: tlsName, hosts: hostList, translated: p.translatedHosts, advertised: advertised, defaultPort: defaultPort}
 	return nodeData, nil
 }
 

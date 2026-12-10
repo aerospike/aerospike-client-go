@@ -30,6 +30,7 @@ import (
 )
 
 type recordingSeedProvider struct {
+	SeedCandidateProviderDefaults
 	options map[string]any
 }
 
@@ -40,6 +41,7 @@ func (provider *recordingSeedProvider) NeedsPeriodicRefresh() bool { return fals
 func (provider *recordingSeedProvider) SupportsDeadline() bool     { return false }
 
 type recordingTranslator struct {
+	AddressTranslatorDefaults
 	options map[string]any
 	calls   atomic.Int64
 }

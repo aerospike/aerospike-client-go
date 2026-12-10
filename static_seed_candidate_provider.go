@@ -22,6 +22,7 @@ func NewStaticSeedCandidateProvider(seeds ...*Host) SeedCandidateProvider {
 }
 
 type staticSeedCandidateProvider struct {
+	SeedCandidateProviderDefaults
 	seeds []*Host
 }
 

@@ -119,7 +119,7 @@ func TestTLSEnvProxy(t *testing.T) {
 	}
 	namespace := requiredEnvValue(t, "ENV_NAMESPACE")
 	roots := tlsEnvRoots(t, requiredEnvValue(t, "PROXY_CA"))
-	forwarders := forwarderTranslator{}
+	forwarders := map[string]Host{}
 	for _, node := range []string{"PROXY_NODE_A", "PROXY_NODE_B"} {
 		forwarders[requiredEnvValue(t, node+"_NAME")] = Host{
 			Name: requiredEnvValue(t, node+"_HOST"),
@@ -129,7 +129,7 @@ func TestTLSEnvProxy(t *testing.T) {
 	seed := forwarders[requiredEnvValue(t, "PROXY_NODE_A_NAME")]
 
 	policy := tlsEnvClientPolicy(roots)
-	policy.AddressTranslator = forwarders
+	policy.AddressTranslator = forwarderTranslator{forwarderByNode: forwarders}
 	client, err := NewClientWithPolicyAndHost(policy, &Host{Name: seed.Name, TLSName: tlsName, Port: seed.Port})
 	if err != nil {
 		t.Fatal(err)
@@ -169,10 +169,13 @@ func TestTLSEnvProxy(t *testing.T) {
 }
 
 // forwarderTranslator maps each node name to the forwarder in front of it.
-type forwarderTranslator map[string]Host
+type forwarderTranslator struct {
+	AddressTranslatorDefaults
+	forwarderByNode map[string]Host
+}
 
-func (forwarders forwarderTranslator) Translate(advertised Endpoint) (Host, bool) {
-	forwarder, known := forwarders[advertised.NodeName]
+func (translator forwarderTranslator) Translate(advertised Endpoint) (Host, bool) {
+	forwarder, known := translator.forwarderByNode[advertised.NodeName]
 	return Host{Name: forwarder.Name, Port: forwarder.Port, TLSName: forwarder.Name}, known
 }
 

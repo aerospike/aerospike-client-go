@@ -454,11 +454,12 @@ func (refresher *seedRefresher) abort() {
 	})
 }
 
-// closeSeedProvider closes a provider that implements io.Closer.
+// closeSeedProvider closes the provider.
 func closeSeedProvider(provider SeedCandidateProvider) {
-	if closer, isCloser := provider.(io.Closer); isCloser {
-		closeDiscoveryPlugin(closer, "Seed candidate provider "+seedProviderDisplayName(provider))
+	if provider == nil {
+		return
 	}
+	closeDiscoveryPlugin(provider, "Seed candidate provider "+seedProviderDisplayName(provider))
 }
 
 // closeDiscoveryPlugin calls Close and logs a returned error or a panic
