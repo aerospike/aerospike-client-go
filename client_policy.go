@@ -859,7 +859,7 @@ func (cp *ClientPolicy) ensureErrorRates() *ClientPolicy {
 }
 
 // requirePluginDefaultsByValue rejects a plugin that embeds its defaults as a nil
-// pointer when FailIfNotConnected is set, and otherwise logs and drops it.
+// pointer when FailIfNotConnected is set, and otherwise logs, closes and drops it.
 func (cp *ClientPolicy) requirePluginDefaultsByValue() (*ClientPolicy, Error) {
 	usable := *cp
 	if err := requireTranslatorDefaultsEmbeddedByValue(cp.AddressTranslator); err != nil {
@@ -867,6 +867,7 @@ func (cp *ClientPolicy) requirePluginDefaultsByValue() (*ClientPolicy, Error) {
 			return nil, err
 		}
 		logger.Logger.Error("%s. Ignoring the translator.", err)
+		closeAddressTranslator(cp.AddressTranslator)
 		usable.AddressTranslator = nil
 	}
 	if err := requireSeedProviderDefaultsEmbeddedByValue(cp.SeedProvider); err != nil {
@@ -874,6 +875,7 @@ func (cp *ClientPolicy) requirePluginDefaultsByValue() (*ClientPolicy, Error) {
 			return nil, err
 		}
 		logger.Logger.Error("%s. Ignoring the provider.", err)
+		closeSeedProvider(cp.SeedProvider)
 		usable.SeedProvider = nil
 	}
 	return &usable, nil

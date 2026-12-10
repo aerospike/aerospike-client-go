@@ -257,7 +257,8 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 			const message = "embeds SeedCandidateProviderDefaults as a nil pointer"
 			logs := captureWarnLogs()
 			translator := &closeTrackingTranslator{}
-			policy := discoveryPluginPolicy(&nilEmbeddedDefaultsSeedProvider{}, translator)
+			provider := &nilEmbeddedDefaultsSeedProvider{}
+			policy := discoveryPluginPolicy(provider, translator)
 			policy.DiscoveryExecutionMode = DiscoveryExecutionTend
 			policy.FailIfNotConnected = failIfNotConnected
 
@@ -276,6 +277,7 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 			gm.Expect(client).ToNot(gm.BeNil(), "the build failed: %v", err)
 			gm.Expect(client.cluster.seedSnapshot()).To(gm.ConsistOf(gm.HaveField("Port", deadSeed.Port)))
 			gm.Expect(logs.linesNaming(message)).To(gm.HaveLen(1))
+			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)), "the ignored provider was not closed")
 			client.Close()
 			gm.Eventually(translator.closeCalls.Load, "2s", "10ms").Should(gm.Equal(int64(1)))
 		},
@@ -369,9 +371,15 @@ func (noHostsSeedProvider) NeedsPeriodicRefresh() bool { return true }
 func (noHostsSeedProvider) SupportsDeadline() bool     { return false }
 
 // nilEmbeddedDefaultsSeedProvider embeds its defaults as a nil pointer, so
-// every promoted default method panics.
+// every promoted default method panics. Its own Close counts the calls.
 type nilEmbeddedDefaultsSeedProvider struct {
 	*SeedCandidateProviderDefaults
+	closeCalls atomic.Int64
+}
+
+func (provider *nilEmbeddedDefaultsSeedProvider) Close() error {
+	provider.closeCalls.Add(1)
+	return nil
 }
 
 func (*nilEmbeddedDefaultsSeedProvider) RefreshSeedCandidates(*SeedCandidateContext) ([]*Host, error) {
