@@ -874,7 +874,7 @@ var _ = gg.Describe("Node address move", gg.Label("discovery"), func() {
 		var port int
 
 		gg.BeforeEach(func() {
-			port = freePortOn(first, second)
+			port = stablePortOn(first, second)
 		})
 
 		// openCluster connects to a seed on its own port, so the servers on
@@ -1247,6 +1247,18 @@ func freePortOn(ips ...net.IP) int {
 		}
 	}
 	panic(fmt.Sprintf("no port free on every address of %v", ips))
+}
+
+// The port also reaches TEST-NET addresses; CI egress monitoring treats each new port there as a new destination.
+const stablePortBase, stablePortCount = 31000, 50
+
+func stablePortOn(ips ...net.IP) int {
+	for port := stablePortBase; port < stablePortBase+stablePortCount; port++ {
+		if portFreeOn(port, ips) {
+			return port
+		}
+	}
+	panic(fmt.Sprintf("no port in %d-%d free on every address of %v", stablePortBase, stablePortBase+stablePortCount-1, ips))
 }
 
 func portFreeOn(port int, ips []net.IP) bool {
