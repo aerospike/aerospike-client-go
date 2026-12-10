@@ -170,12 +170,9 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 		}
 	}()
 
-	usablePolicy, policyErr := loadedPolicy.requirePluginDefaultsByValue()
-	if policyErr != nil {
+	if policyErr := loadedPolicy.requirePluginDefaultsByValue(); policyErr != nil {
 		return nil, policyErr
 	}
-	policy.Store(usablePolicy)
-	loadedPolicy = usablePolicy
 
 	// Validate the policy params
 	if loadedPolicy.MinConnectionsPerNode > loadedPolicy.ConnectionQueueSize {

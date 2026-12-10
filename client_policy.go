@@ -858,27 +858,12 @@ func (cp *ClientPolicy) ensureErrorRates() *ClientPolicy {
 	return returnPolicy
 }
 
-// requirePluginDefaultsByValue rejects a plugin that embeds its defaults as a nil
-// pointer when FailIfNotConnected is set, and otherwise logs, closes and drops it.
-func (cp *ClientPolicy) requirePluginDefaultsByValue() (*ClientPolicy, Error) {
-	usable := *cp
+// requirePluginDefaultsByValue rejects a plugin that is a nil pointer or embeds its defaults as a nil pointer.
+func (cp *ClientPolicy) requirePluginDefaultsByValue() Error {
 	if err := requireTranslatorDefaultsEmbeddedByValue(cp.AddressTranslator); err != nil {
-		if cp.FailIfNotConnected {
-			return nil, err
-		}
-		logger.Logger.Error("%s. Ignoring the translator.", err)
-		closeAddressTranslator(cp.AddressTranslator)
-		usable.AddressTranslator = nil
+		return err
 	}
-	if err := requireSeedProviderDefaultsEmbeddedByValue(cp.SeedProvider); err != nil {
-		if cp.FailIfNotConnected {
-			return nil, err
-		}
-		logger.Logger.Error("%s. Ignoring the provider.", err)
-		closeSeedProvider(cp.SeedProvider)
-		usable.SeedProvider = nil
-	}
-	return &usable, nil
+	return requireSeedProviderDefaultsEmbeddedByValue(cp.SeedProvider)
 }
 
 // defaultsReachable reports whether the embedded defaults marker can be called without a nil-pointer panic.

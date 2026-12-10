@@ -16,6 +16,7 @@ package aerospike
 
 import (
 	"io"
+	"reflect"
 
 	"github.com/aerospike/aerospike-client-go/v8/types"
 )
@@ -79,9 +80,15 @@ func (SeedCandidateProviderDefaults) Close() error { return nil }
 
 func (SeedCandidateProviderDefaults) mustEmbedSeedCandidateProviderDefaults() {}
 
-// requireSeedProviderDefaultsEmbeddedByValue rejects a seed provider that embeds SeedCandidateProviderDefaults as a nil pointer.
+// requireSeedProviderDefaultsEmbeddedByValue rejects a seed provider that is a nil pointer or embeds SeedCandidateProviderDefaults as a nil pointer.
 func requireSeedProviderDefaultsEmbeddedByValue(provider SeedCandidateProvider) Error {
-	if provider == nil || defaultsReachable(provider.mustEmbedSeedCandidateProviderDefaults) {
+	if provider == nil {
+		return nil
+	}
+	if value := reflect.ValueOf(provider); value.Kind() == reflect.Pointer && value.IsNil() {
+		return newError(types.PARAMETER_ERROR, "Seed candidate provider "+seedProviderDisplayName(provider)+" is a nil pointer")
+	}
+	if defaultsReachable(provider.mustEmbedSeedCandidateProviderDefaults) {
 		return nil
 	}
 	return newError(types.PARAMETER_ERROR, "Seed candidate provider "+seedProviderDisplayName(provider)+" embeds SeedCandidateProviderDefaults as a nil pointer, embed it by value")

@@ -17,6 +17,7 @@ package aerospike
 import (
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"sync"
 
@@ -115,12 +116,19 @@ func closeAddressTranslator(translator AddressTranslator) {
 	if translator == nil {
 		return
 	}
-	closeDiscoveryPlugin(translator, "Address translator "+translatorDisplayName(translator))
+	misbuilt := requireTranslatorDefaultsEmbeddedByValue(translator) != nil
+	closeDiscoveryPlugin(translator, "Address translator "+translatorDisplayName(translator), misbuilt)
 }
 
-// requireTranslatorDefaultsEmbeddedByValue rejects a translator that embeds AddressTranslatorDefaults as a nil pointer.
+// requireTranslatorDefaultsEmbeddedByValue rejects a translator that is a nil pointer or embeds AddressTranslatorDefaults as a nil pointer.
 func requireTranslatorDefaultsEmbeddedByValue(translator AddressTranslator) Error {
-	if translator == nil || defaultsReachable(translator.mustEmbedAddressTranslatorDefaults) {
+	if translator == nil {
+		return nil
+	}
+	if value := reflect.ValueOf(translator); value.Kind() == reflect.Pointer && value.IsNil() {
+		return newError(types.PARAMETER_ERROR, "Address translator "+translatorDisplayName(translator)+" is a nil pointer")
+	}
+	if defaultsReachable(translator.mustEmbedAddressTranslatorDefaults) {
 		return nil
 	}
 	return newError(types.PARAMETER_ERROR, "Address translator "+translatorDisplayName(translator)+" embeds AddressTranslatorDefaults as a nil pointer, embed it by value")

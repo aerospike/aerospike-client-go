@@ -252,10 +252,8 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 		}, "Address translator *aerospike.closeTrackingTranslator close failed: translator close failure"),
 	)
 
-	gg.DescribeTable("handles a seed provider that embeds its defaults as a nil pointer by FailIfNotConnected",
+	gg.DescribeTable("rejects a seed provider that embeds its defaults as a nil pointer and closes both plugins",
 		func(failIfNotConnected bool) {
-			const message = "embeds SeedCandidateProviderDefaults as a nil pointer"
-			logs := captureWarnLogs()
 			translator := &closeTrackingTranslator{}
 			provider := &nilEmbeddedDefaultsSeedProvider{}
 			policy := discoveryPluginPolicy(provider, translator)
@@ -264,26 +262,47 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 
 			client, err := buildClient(policy, deadSeed)
 
-			if failIfNotConnected {
-				gm.Expect(client).To(gm.BeNil())
-				var clientErr Error
-				gm.Expect(errors.As(err, &clientErr)).To(gm.BeTrue(), "the build panicked instead of returning an error: %v", err)
-				gm.Expect(clientErr.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
-				gm.Expect(err.Error()).To(gm.ContainSubstring(message))
-				gm.Expect(translator.closeCalls.Load()).To(gm.Equal(int64(1)))
-				return
-			}
-
-			gm.Expect(client).ToNot(gm.BeNil(), "the build failed: %v", err)
-			gm.Expect(client.cluster.seedSnapshot()).To(gm.ConsistOf(gm.HaveField("Port", deadSeed.Port)))
-			gm.Expect(logs.linesNaming(message)).To(gm.HaveLen(1))
-			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)), "the ignored provider was not closed")
-			client.Close()
-			gm.Eventually(translator.closeCalls.Load, "2s", "10ms").Should(gm.Equal(int64(1)))
+			gm.Expect(client).To(gm.BeNil())
+			var clientErr Error
+			gm.Expect(errors.As(err, &clientErr)).To(gm.BeTrue(), "the build panicked or succeeded instead of returning an error: %v", err)
+			gm.Expect(clientErr.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+			gm.Expect(err.Error()).To(gm.ContainSubstring("embeds SeedCandidateProviderDefaults as a nil pointer"))
+			gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)))
+			gm.Expect(translator.closeCalls.Load()).To(gm.Equal(int64(1)))
 		},
-		gg.Entry("returns the error when FailIfNotConnected is set", true),
-		gg.Entry("logs the error and uses the configured seeds otherwise", false),
+		gg.Entry("when FailIfNotConnected is set", true),
+		gg.Entry("when FailIfNotConnected is not set", false),
 	)
+
+	gg.DescribeTable("reports a plugin that is a nil pointer as a nil pointer, not as a nil-pointer embed",
+		func(translator AddressTranslator, provider SeedCandidateProvider, message string) {
+			policy := discoveryPluginPolicy(provider, translator)
+			policy.FailIfNotConnected = true
+
+			client, err := buildClient(policy, deadSeed)
+
+			gm.Expect(client).To(gm.BeNil())
+			var clientErr Error
+			gm.Expect(errors.As(err, &clientErr)).To(gm.BeTrue(), "the build panicked or succeeded instead of returning an error: %v", err)
+			gm.Expect(clientErr.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+			gm.Expect(err.Error()).To(gm.ContainSubstring(message))
+			gm.Expect(err.Error()).ToNot(gm.ContainSubstring("embeds"))
+		},
+		gg.Entry("for a translator", (*closeTrackingTranslator)(nil), nil, "Address translator *aerospike.closeTrackingTranslator is a nil pointer"),
+		gg.Entry("for a seed provider", nil, (*noHostsSeedProvider)(nil), "Seed candidate provider *aerospike.noHostsSeedProvider is a nil pointer"),
+	)
+
+	gg.It("rejects a translator that embeds its defaults as a nil pointer without warning that its inherited Close panicked", func() {
+		logs := captureWarnLogs()
+		policy := discoveryPluginPolicy(nil, &nilEmbeddedDefaultsTranslator{})
+		policy.FailIfNotConnected = true
+
+		client, err := buildClient(policy, deadSeed)
+
+		gm.Expect(client).To(gm.BeNil())
+		gm.Expect(err).To(gm.MatchError(gm.ContainSubstring("embeds AddressTranslatorDefaults as a nil pointer")))
+		gm.Expect(logs.linesNaming("close failed")).To(gm.BeEmpty())
+	})
 
 	gg.It("logs no plugin close failure when a client without discovery plugins is rejected for its policy", func() {
 		logs := captureWarnLogs()
@@ -387,3 +406,13 @@ func (*nilEmbeddedDefaultsSeedProvider) RefreshSeedCandidates(*SeedCandidateCont
 }
 
 func (*nilEmbeddedDefaultsSeedProvider) NeedsPeriodicRefresh() bool { return true }
+
+// nilEmbeddedDefaultsTranslator embeds its defaults as a nil pointer and keeps
+// the promoted Close, which panics.
+type nilEmbeddedDefaultsTranslator struct {
+	*AddressTranslatorDefaults
+}
+
+func (*nilEmbeddedDefaultsTranslator) Translate(advertised Endpoint) (Host, bool) {
+	return Host{Name: advertised.Host, Port: advertised.Port}, true
+}
