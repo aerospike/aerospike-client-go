@@ -131,27 +131,13 @@ type ClientPolicy struct {
 	// Minimum possible interval is 10 Milliseconds.
 	TendInterval time.Duration //= 1 second
 
-	// IpMap translates server-advertised addresses into client-reachable ones. It is
-	// used when client and server sit on different networks (e.g. an on-prem client
-	// reaching a cloud cluster through a load balancer), so the internal address a node
-	// advertises during discovery can be rewritten into an address the client can
-	// actually connect to. Default is nil (no translation).
-	//
-	// The key is the host (no port) the server advertises. The value is the address the
-	// client should use instead: either "host" (port preserved, matching the Java and C
-	// clients) or "host:port" (host and port both replaced — needed when several nodes
-	// sit behind one load-balancer hostname and are distinguished only by port). A
-	// missing key leaves the address unchanged. It is applied on both the
-	// seed/service-address path (node_validator.go) and the peers path (peers_parser.go).
-	//
-	// NOTE: IpMap/NLB fork change. Stock declares this identical field but never
-	// applies it (dead since the 2021 addFriends removal); this fork re-wires it and
-	// additionally accepts "host:port" values.
+	// IpMap maps the host a server advertises to the address the client connects to instead,
+	// either "host" (port kept) or "host:port" (both replaced). Unmapped hosts are used as advertised.
+	// Ignored when AddressTranslator is set. Default is nil.
 	IpMap map[string]string
 
-	// AddressTranslator remaps advertised addresses to client-reachable ones.
-	// Nil uses a static-map over IpMap, matching today's IpMap behaviour.
-	// A translator replaced by the YAML config file is not closed.
+	// AddressTranslator maps server-advertised addresses to the addresses the client connects to.
+	// Overrides IpMap. Not closed when replaced by the YAML config file.
 	AddressTranslator AddressTranslator //= nil
 
 	// TranslationOnMiss is used when the translator has no mapping.
