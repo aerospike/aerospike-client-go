@@ -292,6 +292,37 @@ var _ = gg.Describe("Discovery plugin close", gg.Label("discovery"), func() {
 		gg.Entry("for a seed provider", nil, (*noHostsSeedProvider)(nil), "Seed candidate provider *aerospike.noHostsSeedProvider is a nil pointer"),
 	)
 
+	gg.DescribeTable("rejects an undefined discovery execution mode without calling the provider and closes both plugins",
+		func(periodicProvider bool, failIfNotConnected bool) {
+			translator := &closeTrackingTranslator{}
+			var provider *scriptedSeedProvider
+			var seedProvider SeedCandidateProvider
+			if periodicProvider {
+				provider = periodicDeadlineProvider([]*Host{})
+				seedProvider = provider
+			}
+			policy := discoveryPluginPolicy(seedProvider, translator)
+			policy.DiscoveryExecutionMode = DiscoveryExecutionMode(2)
+			policy.FailIfNotConnected = failIfNotConnected
+
+			client, err := buildClient(policy, deadSeed)
+
+			gm.Expect(client).To(gm.BeNil())
+			var clientErr Error
+			gm.Expect(errors.As(err, &clientErr)).To(gm.BeTrue(), "the build panicked or succeeded instead of returning an error: %v", err)
+			gm.Expect(clientErr.Matches(types.PARAMETER_ERROR)).To(gm.BeTrue())
+			gm.Expect(err.Error()).To(gm.ContainSubstring("Invalid discovery execution mode 2"))
+			gm.Expect(translator.closeCalls.Load()).To(gm.Equal(int64(1)))
+			if periodicProvider {
+				gm.Expect(provider.calls.Load()).To(gm.BeZero())
+				gm.Expect(provider.closeCalls.Load()).To(gm.Equal(int64(1)))
+			}
+		},
+		gg.Entry("with the static seed provider", false, true),
+		gg.Entry("with a periodic provider when FailIfNotConnected is set", true, true),
+		gg.Entry("with a periodic provider when FailIfNotConnected is not set", true, false),
+	)
+
 	gg.It("rejects a translator that embeds its defaults as a nil pointer without warning that its inherited Close panicked", func() {
 		logs := captureWarnLogs()
 		policy := discoveryPluginPolicy(nil, &nilEmbeddedDefaultsTranslator{})

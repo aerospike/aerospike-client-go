@@ -153,6 +153,11 @@ func newSeedRefresher(policy *ClientPolicy, staticSeeds []*Host, publish func([]
 }
 
 func (refresher *seedRefresher) validate(policy *ClientPolicy) Error {
+	switch refresher.executionMode {
+	case DiscoveryExecutionThread, DiscoveryExecutionTend:
+	default:
+		return newError(types.PARAMETER_ERROR, fmt.Sprintf("Invalid discovery execution mode %d. Valid values are DiscoveryExecutionThread and DiscoveryExecutionTend", refresher.executionMode))
+	}
 	if !refresher.periodic {
 		return nil
 	}
