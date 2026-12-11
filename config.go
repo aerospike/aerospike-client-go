@@ -338,7 +338,7 @@ func (dc *DynConfig) initConfig() {
 	if loadedConfig != nil {
 		if err := validateStaticConfig(loadedConfig, dc.seedCandidateProviderFactories, dc.addressTranslatorFactories); err != nil {
 			// An invalid file is ignored as a whole, like any other bad
-			// file, and re-read on the next config interval.
+			// file, and read again only after it changes.
 			logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
 			return
 		}
