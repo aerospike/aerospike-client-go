@@ -459,14 +459,21 @@ func closeSeedProvider(provider SeedCandidateProvider) {
 	if provider == nil {
 		return
 	}
-	closeDiscoveryPlugin(provider, "Seed candidate provider "+seedProviderDisplayName(provider))
+	misbuilt := requireSeedProviderDefaultsEmbeddedByValue(provider) != nil
+	closeDiscoveryPlugin(provider, "Seed candidate provider "+seedProviderDisplayName(provider), misbuilt)
 }
 
 // closeDiscoveryPlugin calls Close and logs a returned error or a panic
 // instead of passing it on. pluginLabel names the plugin in the warning.
-func closeDiscoveryPlugin(closer io.Closer, pluginLabel string) {
+// A panic from a misbuilt plugin is logged at debug level, since the client
+// already rejected it.
+func closeDiscoveryPlugin(closer io.Closer, pluginLabel string, misbuilt bool) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			if misbuilt {
+				logger.Logger.Debug("%s close failed: %v", pluginLabel, recovered)
+				return
+			}
 			logger.Logger.Warn("%s close failed: %v", pluginLabel, recovered)
 		}
 	}()
