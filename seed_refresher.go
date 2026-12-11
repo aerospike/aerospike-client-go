@@ -153,6 +153,11 @@ func newSeedRefresher(policy *ClientPolicy, staticSeeds []*Host, publish func([]
 }
 
 func (refresher *seedRefresher) validate(policy *ClientPolicy) Error {
+	switch refresher.executionMode {
+	case DiscoveryExecutionThread, DiscoveryExecutionTend:
+	default:
+		return newError(types.PARAMETER_ERROR, fmt.Sprintf("Invalid discovery execution mode %d. Valid values are DiscoveryExecutionThread and DiscoveryExecutionTend", refresher.executionMode))
+	}
 	if !refresher.periodic {
 		return nil
 	}
@@ -386,6 +391,12 @@ func (refresher *seedRefresher) tendTick(tendCount int) {
 // when that goroutine starts; the tends during construction request none.
 func (refresher *seedRefresher) markTending() {
 	refresher.tending.Set(true)
+}
+
+// refreshesOnTends reports whether a periodic provider refreshes on the tend
+// goroutine, after the startup tends.
+func (refresher *seedRefresher) refreshesOnTends() bool {
+	return refresher != nil && refresher.periodic && refresher.executionMode == DiscoveryExecutionTend && refresher.tending.Get()
 }
 
 // requestUrgentRefresh wakes the thread-mode loop so a client with no nodes
