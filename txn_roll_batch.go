@@ -130,7 +130,7 @@ func (cmd *batchTxnRollCommand) parseRecordResults(ifc command, receiveSize int)
 		if resultCode == types.OK {
 			record.ResultCode = resultCode
 		} else {
-			record.setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.commandSentCounter))
+			record.setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.inDoubtCounter()))
 		}
 	}
 

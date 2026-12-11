@@ -81,6 +81,13 @@ type Connection struct {
 	totalReceived int64
 	// value of totalReceived once the current response is fully read; 0 if unknown
 	expectedReceived int64
+	// set once any data has been read; unlike totalReceived it is never reset
+	hasReceived bool
+	// set when a read failed with a TLS alert before any data was received.
+	// In TLS 1.3 the client's handshake completes before the server verifies
+	// the client certificate, so a rejected certificate surfaces as an alert
+	// on the first read, before the server has processed any request.
+	rejectedBeforeFirstResponse bool
 
 	// histogram to adjust the buff size to optimal value over time
 	buffHist             *histogram.Log2
@@ -297,12 +304,17 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 		}
 	}
 
+	if total > 0 {
+		ctn.hasReceived = true
+	}
+
 	if total == length {
 		// If all required bytes are read, ignore any potential error.
 		// The error will bubble up on the next network io if it matters.
 		return total, nil
 	}
 
+	ctn.rejectedBeforeFirstResponse = !ctn.hasReceived && isTLSAlert(err)
 	aerr = chainErrors(errToAerospikeErr(ctn, err), aerr)
 
 	if ctn.node != nil {
@@ -316,6 +328,17 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 	}
 
 	return total, aerr
+}
+
+// isTLSAlert returns true if err is, or wraps, an alert sent by the TLS peer.
+func isTLSAlert(err error) bool {
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "remote error"
 }
 
 // IsConnected returns true if the connection is not closed yet.
