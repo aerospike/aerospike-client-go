@@ -117,6 +117,26 @@ func ClusterCommandCounts(client *Client) (errors, retries int) {
 	return
 }
 
+// SetVectorSupportForTest overrides whether the client treats every node as supporting vectors.
+func (clstr *Cluster) SetVectorSupportForTest(supported bool) {
+	clstr.supportsVector.Set(supported)
+}
+
+// SetQueryOrderBySupportForTest overrides whether the client treats every node as supporting Top-K queries.
+func (clstr *Cluster) SetQueryOrderBySupportForTest(supported bool) {
+	clstr.supportsQueryOrderBy.Set(supported)
+}
+
+// QueryWithoutTopKChecksForTest runs Query without the client's Top-K checks,
+// so a test can send a Top-K request the server rejects.
+func (clnt *Client) QueryWithoutTopKChecksForTest(policy *QueryPolicy, statement *Statement) *Recordset {
+	policy = clnt.getUsableQueryPolicy(policy)
+	tracker := newPartitionTrackerForNodes(&policy.MultiPolicy, clnt.cluster.GetNodes())
+	recordset := newRecordset(policy.RecordQueueSize, 1)
+	go clnt.queryPartitions(policy, tracker, statement, recordset)
+	return recordset
+}
+
 func NewWriteCommand(
 	cluster *Cluster,
 	policy *WritePolicy,
@@ -242,6 +262,35 @@ func (txr *TxnRoll) RollRecords() []*BatchRecord {
 // with MRT_COMMITTED.
 func (txr *TxnRoll) AlreadyCommitted() bool {
 	return txr.alreadyCommitted
+}
+
+// LastUpdateTimesForTest runs a Top-K statement on every node, as a Top-K
+// query does, and returns each record's last-update time by digest. A time is
+// 0 when the server sent none.
+func (clnt *Client) LastUpdateTimesForTest(statement *Statement) (map[[20]byte]int64, Error) {
+	policy := clnt.getUsableQueryPolicy(nil)
+	tracker := newPartitionTrackerForNodes(&policy.MultiPolicy, clnt.cluster.GetNodes())
+	nodePartitionsList, err := tracker.assignPartitionsToNodes(clnt.cluster, statement.Namespace)
+	if err != nil {
+		return nil, err
+	}
+
+	merger := newTopKMerger(statement)
+	recordset := newRecordset(policy.RecordQueueSize, len(nodePartitionsList))
+	for _, nodePartitions := range nodePartitionsList {
+		cmd := newQueryPartitionCommand(policy, tracker, nodePartitions, statement, recordset)
+		cmd.sendTopK = true
+		cmd.topKMerger = merger
+		if err := cmd.Execute(); err != nil {
+			return nil, err
+		}
+	}
+
+	times := make(map[[20]byte]int64, len(merger.byDigest))
+	for digest, entry := range merger.byDigest {
+		times[digest] = entry.lastUpdateTime
+	}
+	return times, nil
 }
 
 // QueryReplyWire builds a header-only query reply carrying resultCode and the

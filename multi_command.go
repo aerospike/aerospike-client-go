@@ -39,6 +39,17 @@ type baseMultiCommand struct {
 	tracker        *partitionTracker
 	nodePartitions *nodePartitions
 
+	// topKMerger collects the records of a Top-K query instead of the recordset.
+	topKMerger *topKMerger
+
+	// lastUpdateTime is the current Top-K record's last-update time, or 0 when
+	// the server sent none. Reset at the start of each parseKey.
+	lastUpdateTime int64
+
+	// The current Top-K record's raw bins, reused for every record.
+	topKBins     []topKRawBin
+	topKBinBytes []byte
+
 	terminationErrorType types.ResultCode
 
 	resObjType     reflect.Type
@@ -265,6 +276,8 @@ func (cmd *baseMultiCommand) parseKey(fieldCount int, bval *int64) (*Key, Error)
 	var userKey Value
 	var err Error
 
+	cmd.lastUpdateTime = 0
+
 	for i := 0; i < fieldCount; i++ {
 		if err = cmd.readBytes(4); err != nil {
 			return nil, err
@@ -293,6 +306,13 @@ func (cmd *baseMultiCommand) parseKey(fieldCount int, bval *int64) (*Key, Error)
 			if bval != nil {
 				v := Buffer.LittleBytesToInt64(cmd.dataBuffer, 1)
 				*bval = v
+			}
+		case LAST_UPDATE_TIME:
+			if cmd.topKMerger != nil {
+				if size != 8 {
+					return nil, newError(types.PARSE_ERROR, fmt.Sprintf("Last-update time field has invalid size: %d", size)).setNode(cmd.node)
+				}
+				cmd.lastUpdateTime = Buffer.BytesToInt64(cmd.dataBuffer, 1)
 			}
 		}
 	}
@@ -413,6 +433,24 @@ func (cmd *baseMultiCommand) readBytes(length int) (err Error) {
 	return nil
 }
 
+// addBinValue sets a bin's value, collecting repeated values of an operation
+// query into OpResults.
+func addBinValue(bins BinMap, name string, value any, isOperation bool) {
+	if !isOperation {
+		bins[name] = value
+		return
+	}
+	if existingValue, exists := bins[name]; exists {
+		if opResults, isOpResults := existingValue.(OpResults); isOpResults {
+			bins[name] = append(opResults, value)
+		} else {
+			bins[name] = OpResults{existingValue, value}
+		}
+	} else {
+		bins[name] = value
+	}
+}
+
 func (cmd *baseMultiCommand) parseRecordResults(ifc command, receiveSize int) (bool, Error) {
 	// Read/parse remaining message bytes one record at a time.
 	cmd.dataOffset = 0
@@ -480,6 +518,16 @@ func (cmd *baseMultiCommand) parseRecordResults(ifc command, receiveSize int) (b
 			continue
 		}
 
+		// Top-K records arrive best first, not in digest order, so they set no
+		// resume point: a retried partition is scanned again and the merger
+		// drops the duplicates.
+		if cmd.topKMerger != nil && cmd.selectCases == nil {
+			if err := cmd.mergeTopKRecord(key, opCount, generation, expiration, bval); err != nil {
+				return false, newNodeError(cmd.node, err)
+			}
+			continue
+		}
+
 		// if there is a recordset, process the record traditionally
 		// otherwise, it is supposed to be a record channel
 		if cmd.selectCases == nil {
@@ -512,20 +560,7 @@ func (cmd *baseMultiCommand) parseRecordResults(ifc command, receiveSize int) (b
 				if bins == nil {
 					bins = make(BinMap, opCount)
 				}
-
-				if cmd.isOperation {
-					if prev, ok := bins[name]; ok {
-						if prev2, ok := prev.(OpResults); ok {
-							bins[name] = append(prev2, value)
-						} else {
-							bins[name] = OpResults{prev, value}
-						}
-					} else {
-						bins[name] = value
-					}
-				} else {
-					bins[name] = value
-				}
+				addBinValue(bins, name, value, cmd.isOperation)
 			}
 
 			if !cmd.tracker.allowRecord(cmd.nodePartitions) {
