@@ -479,6 +479,9 @@ type nodePartitions struct {
 	recordMax        int64
 	disallowedCount  int64
 	partsUnavailable int
+	// retriedErr is this node's Top-K error from the round, which the next
+	// round retries.
+	retriedErr Error
 }
 
 func newNodePartitions(node *Node, capacity int) *nodePartitions {
