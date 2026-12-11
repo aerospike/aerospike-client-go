@@ -1378,6 +1378,9 @@ func (clnt *Client) QueryExecute(policy *QueryPolicy,
 	statement *Statement,
 	ops ...*Operation,
 ) (*ExecuteTask, Error) {
+	if err := statement.rejectTopK(); err != nil {
+		return nil, err
+	}
 	policy = clnt.getUsableQueryPolicy(policy)
 	writePolicy = clnt.getUsableWritePolicy(writePolicy)
 
@@ -1415,6 +1418,9 @@ func (clnt *Client) ExecuteUDF(policy *QueryPolicy,
 	functionName string,
 	functionArgs ...Value,
 ) (*ExecuteTask, Error) {
+	if err := statement.rejectTopK(); err != nil {
+		return nil, err
+	}
 	policy = clnt.getUsableQueryPolicy(policy)
 	taskId := statement.prepareTaskId()
 
@@ -1451,6 +1457,9 @@ func (clnt *Client) ExecuteUDFNode(policy *QueryPolicy,
 	functionName string,
 	functionArgs ...Value,
 ) (*ExecuteTask, Error) {
+	if err := statement.rejectTopK(); err != nil {
+		return nil, err
+	}
 	policy = clnt.getUsableQueryPolicy(policy)
 	taskId := statement.prepareTaskId()
 
@@ -1544,9 +1553,18 @@ func parseInfoErrorCode(response string) Error {
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) QueryPartitions(policy *QueryPolicy, statement *Statement, partitionFilter *PartitionFilter) (*Recordset, Error) {
 	policy = clnt.getUsableQueryPolicy(policy)
+	if err := statement.validateTopK(policy); err != nil {
+		return nil, err
+	}
 	nodes := clnt.cluster.GetNodes()
 	if len(nodes) == 0 {
 		return nil, ErrClusterIsEmpty.err()
+	}
+	if err := statement.validateTopKCluster(clnt.cluster); err != nil {
+		return nil, err
+	}
+	if statement.hasTopK() && partitionFilter != nil && partitionFilter.hasResumePoints() {
+		return nil, newError(types.PARAMETER_ERROR, "Top-K cannot use a partition filter that carries resume points from an earlier query")
 	}
 
 	var tracker *partitionTracker
@@ -1586,6 +1604,12 @@ func (clnt *Client) QueryNode(policy *QueryPolicy, node *Node, statement *Statem
 
 func (clnt *Client) queryNodePartitions(policy *QueryPolicy, node *Node, statement *Statement) (*Recordset, Error) {
 	policy = clnt.getUsableQueryPolicy(policy)
+	if err := statement.validateTopK(policy); err != nil {
+		return nil, err
+	}
+	if err := statement.validateTopKCluster(clnt.cluster); err != nil {
+		return nil, err
+	}
 	tracker := newPartitionTrackerForNode(&policy.MultiPolicy, node)
 
 	// result recordset
