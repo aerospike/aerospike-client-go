@@ -522,6 +522,13 @@ func (nd *Node) newConnection(overrideThreshold bool) (*Connection, Error) {
 		return nil, err
 	}
 
+	if conn.needsConfirmation(clusterClientPolicy) {
+		if err = conn.confirmAccepted(clusterClientPolicy.Timeout); err != nil {
+			conn.Close()
+			return nil, err
+		}
+	}
+
 	nd.stats.ConnectionsSuccessful.IncrementAndGet()
 	conn.setIdleTimeout(clusterClientPolicy.IdleTimeout)
 

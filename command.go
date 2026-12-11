@@ -258,10 +258,7 @@ type baseCommand struct {
 
 	commandSentCounter int
 	commandWasSent     bool
-	// attempts counted in commandSentCounter that never reached the server:
-	// those that failed before sending, and sends on a connection the server
-	// rejected before its first response. They count toward the retry limit
-	// but not toward in-doubt.
+	// attempts that never reached the server; they count toward retries, not in-doubt
 	attemptsNotSent int
 
 	receiveSize int64
@@ -3793,8 +3790,6 @@ func (cmd *baseCommand) compressedSize() int {
 	return int(size)
 }
 
-// inDoubtCounter returns commandSentCounter less the attempts that never
-// reached the server.
 func (cmd *baseCommand) inDoubtCounter() int {
 	return cmd.commandSentCounter - cmd.attemptsNotSent
 }
@@ -4067,8 +4062,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		if err != nil {
 			applyTransactionErrorMetrics(cmd.node)
 
-			// A TLS alert before any response means the server rejected the
-			// connection without processing the command. Retry on a new connection.
+			// the server refused the connection without reading the command
 			if !cmd.oneShot && cmd.conn.rejectedBeforeFirstResponse {
 				cmd.attemptsNotSent++
 				errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
@@ -4152,8 +4146,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 	if cmd.node != nil && cmd.node.cluster != nil {
 		cmd.node.cluster.totalTimeoutExceededCount.GetAndIncrement()
 	}
-	// The iteration that timed out sent nothing. A command that timed out
-	// before its first attempt keeps reporting as before.
+	// the last iteration sent nothing; a timeout before the first attempt reports as before
 	inDoubtCounter := cmd.commandSentCounter
 	if loopCount > 1 {
 		inDoubtCounter = cmd.inDoubtCounter() - 1

@@ -68,9 +68,11 @@ type tlsTestProxy struct {
 	target string
 	cert   *x509.Certificate
 
-	// number of client certificates still to reject; negative rejects all
+	// number of connections still to refuse after the handshake; negative refuses all
 	reject   atomic.Int64
 	rejected atomic.Int64
+	// connections whose first request is the client's `node` confirmation
+	confirmations atomic.Int64
 	// drop the next command sent on a connection that has already relayed a response
 	dropUsed atomic.Bool
 	dropped  atomic.Int64
@@ -81,7 +83,7 @@ type tlsTestProxy struct {
 	conns    []net.Conn
 }
 
-func newTLSTestProxy(minVersion, maxVersion uint16, requireClientCert bool) *tlsTestProxy {
+func newTLSTestProxy(minVersion, maxVersion uint16, clientAuth tls.ClientAuthType) *tlsTestProxy {
 	serverCert, cert := tlsTestCertificate(true)
 	p := &tlsTestProxy{
 		target: net.JoinHostPort(*host, strconv.Itoa(*port)),
@@ -92,10 +94,8 @@ func newTLSTestProxy(minVersion, maxVersion uint16, requireClientCert bool) *tls
 		Certificates: []tls.Certificate{serverCert},
 		MinVersion:   minVersion,
 		MaxVersion:   maxVersion,
-	}
-	if requireClientCert {
-		cfg.ClientAuth = tls.RequireAnyClientCert
-		cfg.VerifyPeerCertificate = func([][]byte, [][]*x509.Certificate) error {
+		ClientAuth:   clientAuth,
+		VerifyConnection: func(tls.ConnectionState) error {
 			for {
 				n := p.reject.Load()
 				if n == 0 {
@@ -103,10 +103,10 @@ func newTLSTestProxy(minVersion, maxVersion uint16, requireClientCert bool) *tls
 				}
 				if n < 0 || p.reject.CompareAndSwap(n, n-1) {
 					p.rejected.Add(1)
-					return errors.New("client certificate rejected")
+					return errors.New("client refused")
 				}
 			}
-		}
+		},
 	}
 
 	ln, err := tls.Listen("tcp", "127.0.0.1:0", cfg)
@@ -180,8 +180,11 @@ func (p *tlsTestProxy) relay(c *tls.Conn) {
 	}()
 
 	buf := make([]byte, 64*1024)
-	for {
+	for first := true; ; first = false {
 		n, err := c.Read(buf)
+		if first && n == 13 && buf[1] == 1 && string(buf[8:n]) == "node\n" {
+			p.confirmations.Add(1)
+		}
 		if n >= 2 && buf[0] == 2 && buf[1] == 3 && responded.Load() && p.dropUsed.CompareAndSwap(true, false) {
 			p.dropped.Add(1)
 			c.NetConn().Close()
@@ -282,7 +285,7 @@ var _ = gg.Describe("TLS version negotiation and certificate rejection", func() 
 	gg.Context("version negotiation", func() {
 
 		gg.It("must negotiate TLS 1.3 with a default config against a TLS 1.3 server", func() {
-			proxy = newTLSTestProxy(tls.VersionTLS13, tls.VersionTLS13, false)
+			proxy = newTLSTestProxy(tls.VersionTLS13, tls.VersionTLS13, tls.NoClientCert)
 			cfg := clientTLSConfig()
 
 			var err as.Error
@@ -297,7 +300,7 @@ var _ = gg.Describe("TLS version negotiation and certificate rejection", func() 
 		})
 
 		gg.It("must negotiate TLS 1.2 with a default config against a TLS 1.2-only server", func() {
-			proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, false)
+			proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, tls.NoClientCert)
 			cfg := clientTLSConfig()
 
 			var err as.Error
@@ -311,7 +314,7 @@ var _ = gg.Describe("TLS version negotiation and certificate rejection", func() 
 		})
 
 		gg.It("must fail with a TLS protocol error when MinVersion is TLS 1.3 and the server only supports TLS 1.2", func() {
-			proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, false)
+			proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, tls.NoClientCert)
 			cfg := clientTLSConfig()
 			cfg.MinVersion = tls.VersionTLS13
 
@@ -332,7 +335,7 @@ var _ = gg.Describe("TLS version negotiation and certificate rejection", func() 
 		})
 
 		gg.It("must connect with MinVersion TLS 1.3 to a TLS 1.3 server", func() {
-			proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS13, false)
+			proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS13, tls.NoClientCert)
 			cfg := clientTLSConfig()
 			cfg.MinVersion = tls.VersionTLS13
 
@@ -346,7 +349,7 @@ var _ = gg.Describe("TLS version negotiation and certificate rejection", func() 
 	})
 
 	gg.It("must not mark a write in doubt when every new connection fails during setup", func() {
-		proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, true)
+		proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, tls.RequireAnyClientCert)
 
 		var err as.Error
 		tlsClient, err = connect(clientTLSConfig())
@@ -368,132 +371,196 @@ var _ = gg.Describe("TLS version negotiation and certificate rejection", func() 
 		gm.Expect(proxy.rejected.Load()).To(gm.BeNumerically(">=", 1))
 	})
 
-	gg.Context("client certificate rejected after a TLS 1.3 handshake", func() {
+	gg.Context("new connections over TLS 1.3", func() {
 
-		var key *as.Key
-
-		gg.BeforeEach(func() {
-			proxy = newTLSTestProxy(tls.VersionTLS13, tls.VersionTLS13, true)
-
+		connectTo := func(clientAuth tls.ClientAuthType, withCert bool) {
+			proxy = newTLSTestProxy(tls.VersionTLS13, tls.VersionTLS13, clientAuth)
+			cfg := clientTLSConfig()
+			if !withCert {
+				cfg.Certificates = nil
+			}
 			var err as.Error
-			tlsClient, err = connect(clientTLSConfig())
+			tlsClient, err = connect(cfg)
 			gm.Expect(err).ToNot(gm.HaveOccurred())
 			expectAllVersions(tls.VersionTLS13)
-
-			key, err = as.NewKey(ns, set, randString(20))
-			gm.Expect(err).ToNot(gm.HaveOccurred())
-		})
-
-		writePolicy := func(maxRetries int, totalTimeout time.Duration) *as.WritePolicy {
-			wp := as.NewWritePolicy(0, 0)
-			wp.MaxRetries = maxRetries
-			wp.TotalTimeout = totalTimeout
-			wp.SocketTimeout = time.Second
-			wp.SleepBetweenRetries = time.Millisecond
-			return wp
 		}
 
-		batchPolicy := func(maxRetries int, totalTimeout time.Duration) *as.BatchPolicy {
-			bp := as.NewBatchPolicy()
-			bp.MaxRetries = maxRetries
-			bp.TotalTimeout = totalTimeout
-			bp.SocketTimeout = time.Second
-			bp.SleepBetweenRetries = time.Millisecond
-			return bp
-		}
-
-		batchWrites := func() []as.BatchRecordIfc {
-			records := make([]as.BatchRecordIfc, 3)
-			for i := range records {
-				k, err := as.NewKey(ns, set, randString(20))
-				gm.Expect(err).ToNot(gm.HaveOccurred())
-				records[i] = as.NewBatchWrite(nil, k, as.PutOp(as.NewBin("v", i)))
-			}
-			return records
-		}
-
-		gg.It("must retry a Put on a new connection and succeed when only the first connection is rejected", func() {
-			proxy.reject.Store(1)
-
-			err := tlsClient.PutBins(writePolicy(3, 5*time.Second), key, as.NewBin("v", 7))
-			gm.Expect(err).ToNot(gm.HaveOccurred())
-			gm.Expect(proxy.rejected.Load()).To(gm.Equal(int64(1)))
-
-			rec, err := tlsClient.Get(nil, key)
-			gm.Expect(err).ToNot(gm.HaveOccurred())
-			gm.Expect(rec.Bins["v"]).To(gm.Equal(7))
+		gg.It("must be confirmed with a node request when the client presents a certificate", func() {
+			connectTo(tls.RequireAnyClientCert, true)
+			before := proxy.confirmations.Load()
+			putGet(tlsClient)
+			gm.Expect(proxy.confirmations.Load()).To(gm.BeNumerically(">", before))
 		})
 
-		gg.It("must return a Put error that is not in doubt when every connection is rejected", func() {
-			proxy.reject.Store(-1)
-
-			err := tlsClient.PutBins(writePolicy(3, 10*time.Second), key, as.NewBin("v", 7))
-			gm.Expect(err).To(gm.HaveOccurred())
-			gm.Expect(err.IsInDoubt()).To(gm.BeFalse())
-			gm.Expect(err.Matches(types.MAX_RETRIES_EXCEEDED)).To(gm.BeTrue())
-			gm.Expect(strings.Count(err.Error(), "ResultCode: NETWORK_ERROR")).To(gm.Equal(3))
-			gm.Expect(proxy.rejected.Load()).To(gm.BeNumerically(">=", 3))
-
-			proxy.reject.Store(0)
-			_, err = tlsClient.Get(nil, key)
-			gm.Expect(err).To(gm.HaveOccurred())
-			gm.Expect(err.Matches(types.KEY_NOT_FOUND_ERROR)).To(gm.BeTrue())
+		gg.It("must not be confirmed when the client presents no certificate", func() {
+			connectTo(tls.RequestClientCert, false)
+			putGet(tlsClient)
+			gm.Expect(proxy.confirmations.Load()).To(gm.BeZero())
 		})
 
-		gg.It("must stop retrying at TotalTimeout and not be in doubt when every connection is rejected", func() {
-			proxy.reject.Store(-1)
-
-			start := time.Now()
-			err := tlsClient.PutBins(writePolicy(1000000, 300*time.Millisecond), key, as.NewBin("v", 7))
-			gm.Expect(time.Since(start)).To(gm.BeNumerically("<", 5*time.Second))
-			gm.Expect(err).To(gm.HaveOccurred())
-			gm.Expect(err.IsInDoubt()).To(gm.BeFalse())
-			gm.Expect(err.Matches(types.TIMEOUT)).To(gm.BeTrue())
-			gm.Expect(proxy.rejected.Load()).To(gm.BeNumerically(">=", 1))
-		})
-
-		gg.It("must retry a batch write on a new connection and succeed when only the first connection is rejected", func() {
-			proxy.reject.Store(1)
-
-			records := batchWrites()
-			err := tlsClient.BatchOperate(batchPolicy(3, 5*time.Second), records)
-			gm.Expect(err).ToNot(gm.HaveOccurred())
-			gm.Expect(proxy.rejected.Load()).To(gm.Equal(int64(1)))
-			for _, r := range records {
-				br := r.BatchRec()
-				gm.Expect(br.ResultCode).To(gm.Equal(types.OK))
-				gm.Expect(br.InDoubt).To(gm.BeFalse())
-			}
-		})
-
-		gg.It("must return a batch write error that is not in doubt when every connection is rejected", func() {
-			proxy.reject.Store(-1)
-
-			records := batchWrites()
-			err := tlsClient.BatchOperate(batchPolicy(3, 10*time.Second), records)
-			gm.Expect(err).To(gm.HaveOccurred())
-			gm.Expect(err.IsInDoubt()).To(gm.BeFalse())
-			gm.Expect(err.Matches(types.MAX_RETRIES_EXCEEDED)).To(gm.BeTrue())
-			gm.Expect(strings.Count(err.Error(), "ResultCode: NETWORK_ERROR")).To(gm.Equal(3))
-			gm.Expect(proxy.rejected.Load()).To(gm.BeNumerically(">=", 3))
-			for _, r := range records {
-				br := r.BatchRec()
-				gm.Expect(br.ResultCode).ToNot(gm.Equal(types.OK))
-				gm.Expect(br.InDoubt).To(gm.BeFalse())
-			}
-		})
-
-		gg.It("must still mark a write in doubt for a network error after the connection received a response", func() {
-			wp := writePolicy(0, 5*time.Second)
-			gm.Expect(tlsClient.PutBins(wp, key, as.NewBin("v", 1))).ToNot(gm.HaveOccurred())
-
-			proxy.dropUsed.Store(true)
-			err := tlsClient.PutBins(wp, key, as.NewBin("v", 2))
-			gm.Expect(err).To(gm.HaveOccurred())
-			gm.Expect(proxy.dropped.Load()).To(gm.Equal(int64(1)))
-			gm.Expect(err.Matches(types.NETWORK_ERROR)).To(gm.BeTrue())
-			gm.Expect(err.IsInDoubt()).To(gm.BeTrue())
-			gm.Expect(proxy.rejected.Load()).To(gm.BeZero())
+		gg.It("must not be confirmed when the server does not ask for a certificate", func() {
+			connectTo(tls.NoClientCert, true)
+			putGet(tlsClient)
+			gm.Expect(proxy.confirmations.Load()).To(gm.BeZero())
 		})
 	})
+
+	gg.It("must not confirm new connections over TLS 1.2", func() {
+		proxy = newTLSTestProxy(tls.VersionTLS12, tls.VersionTLS12, tls.RequireAnyClientCert)
+		var err as.Error
+		tlsClient, err = connect(clientTLSConfig())
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		putGet(tlsClient)
+		expectAllVersions(tls.VersionTLS12)
+		gm.Expect(proxy.confirmations.Load()).To(gm.BeZero())
+	})
+
+	writePolicy := func(maxRetries int, totalTimeout time.Duration) *as.WritePolicy {
+		wp := as.NewWritePolicy(0, 0)
+		wp.MaxRetries = maxRetries
+		wp.TotalTimeout = totalTimeout
+		wp.SocketTimeout = time.Second
+		wp.SleepBetweenRetries = time.Millisecond
+		return wp
+	}
+
+	batchPolicy := func(maxRetries int, totalTimeout time.Duration) *as.BatchPolicy {
+		bp := as.NewBatchPolicy()
+		bp.MaxRetries = maxRetries
+		bp.TotalTimeout = totalTimeout
+		bp.SocketTimeout = time.Second
+		bp.SleepBetweenRetries = time.Millisecond
+		return bp
+	}
+
+	batchWrites := func() []as.BatchRecordIfc {
+		records := make([]as.BatchRecordIfc, 3)
+		for i := range records {
+			k, err := as.NewKey(ns, set, randString(20))
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			records[i] = as.NewBatchWrite(nil, k, as.PutOp(as.NewBin("v", i)))
+		}
+		return records
+	}
+
+	// With a certificate the refusal fails the confirmation of the new connection;
+	// without one it reaches the command as an alert on its first read.
+	for _, withCert := range []bool{true, false} {
+		withCert := withCert
+		name := "client connection refused after a TLS 1.3 handshake, client without a certificate"
+		clientAuth := tls.RequestClientCert
+		if withCert {
+			name = "client certificate refused after a TLS 1.3 handshake"
+			clientAuth = tls.RequireAnyClientCert
+		}
+
+		gg.Context(name, func() {
+
+			var key *as.Key
+
+			gg.BeforeEach(func() {
+				proxy = newTLSTestProxy(tls.VersionTLS13, tls.VersionTLS13, clientAuth)
+				cfg := clientTLSConfig()
+				if !withCert {
+					cfg.Certificates = nil
+				}
+
+				var err as.Error
+				tlsClient, err = connect(cfg)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				expectAllVersions(tls.VersionTLS13)
+
+				key, err = as.NewKey(ns, set, randString(20))
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+			})
+
+			expectAllRejected := func(err as.Error) {
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(err.IsInDoubt()).To(gm.BeFalse())
+				if withCert {
+					gm.Expect(err.Matches(types.MAX_RETRIES_EXCEEDED, types.TIMEOUT)).To(gm.BeTrue())
+					gm.Expect(err.Error()).ToNot(gm.ContainSubstring("ResultCode: NETWORK_ERROR"))
+				} else {
+					gm.Expect(err.Matches(types.MAX_RETRIES_EXCEEDED)).To(gm.BeTrue())
+					gm.Expect(strings.Count(err.Error(), "ResultCode: NETWORK_ERROR")).To(gm.Equal(3))
+				}
+				gm.Expect(proxy.rejected.Load()).To(gm.BeNumerically(">=", 1))
+			}
+
+			gg.It("must retry a Put on a new connection and succeed when only the first connection is rejected", func() {
+				proxy.reject.Store(1)
+
+				err := tlsClient.PutBins(writePolicy(3, 5*time.Second), key, as.NewBin("v", 7))
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(proxy.rejected.Load()).To(gm.Equal(int64(1)))
+
+				rec, err := tlsClient.Get(nil, key)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(rec.Bins["v"]).To(gm.Equal(7))
+			})
+
+			gg.It("must return a Put error that is not in doubt when every connection is rejected", func() {
+				proxy.reject.Store(-1)
+
+				err := tlsClient.PutBins(writePolicy(3, 2*time.Second), key, as.NewBin("v", 7))
+				expectAllRejected(err)
+
+				_, err = client.Get(nil, key)
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(err.Matches(types.KEY_NOT_FOUND_ERROR)).To(gm.BeTrue(), err.Error())
+			})
+
+			gg.It("must stop retrying at TotalTimeout and not be in doubt when every connection is rejected", func() {
+				proxy.reject.Store(-1)
+
+				start := time.Now()
+				err := tlsClient.PutBins(writePolicy(1000000, 300*time.Millisecond), key, as.NewBin("v", 7))
+				gm.Expect(time.Since(start)).To(gm.BeNumerically("<", 5*time.Second))
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(err.IsInDoubt()).To(gm.BeFalse())
+				gm.Expect(err.Matches(types.TIMEOUT)).To(gm.BeTrue())
+				gm.Expect(proxy.rejected.Load()).To(gm.BeNumerically(">=", 1))
+			})
+
+			gg.It("must retry a batch write on a new connection and succeed when only the first connection is rejected", func() {
+				proxy.reject.Store(1)
+
+				records := batchWrites()
+				err := tlsClient.BatchOperate(batchPolicy(3, 5*time.Second), records)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(proxy.rejected.Load()).To(gm.Equal(int64(1)))
+				for _, r := range records {
+					br := r.BatchRec()
+					gm.Expect(br.ResultCode).To(gm.Equal(types.OK))
+					gm.Expect(br.InDoubt).To(gm.BeFalse())
+				}
+			})
+
+			gg.It("must return a batch write error that is not in doubt when every connection is rejected", func() {
+				proxy.reject.Store(-1)
+
+				records := batchWrites()
+				err := tlsClient.BatchOperate(batchPolicy(3, 2*time.Second), records)
+				expectAllRejected(err)
+				for _, r := range records {
+					br := r.BatchRec()
+					gm.Expect(br.ResultCode).ToNot(gm.Equal(types.OK))
+					gm.Expect(br.InDoubt).To(gm.BeFalse())
+				}
+			})
+
+			gg.It("must still mark a write in doubt for a network error after the connection received a response", func() {
+				wp := writePolicy(0, 5*time.Second)
+				gm.Expect(tlsClient.PutBins(wp, key, as.NewBin("v", 1))).ToNot(gm.HaveOccurred())
+
+				proxy.dropUsed.Store(true)
+				err := tlsClient.PutBins(wp, key, as.NewBin("v", 2))
+				gm.Expect(err).To(gm.HaveOccurred())
+				gm.Expect(proxy.dropped.Load()).To(gm.Equal(int64(1)))
+				gm.Expect(err.Matches(types.NETWORK_ERROR)).To(gm.BeTrue())
+				gm.Expect(err.IsInDoubt()).To(gm.BeTrue())
+				gm.Expect(proxy.rejected.Load()).To(gm.BeZero())
+			})
+		})
+	}
 })

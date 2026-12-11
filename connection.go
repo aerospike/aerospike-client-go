@@ -81,13 +81,12 @@ type Connection struct {
 	totalReceived int64
 	// value of totalReceived once the current response is fully read; 0 if unknown
 	expectedReceived int64
-	// set once any data has been read; unlike totalReceived it is never reset
+	// never reset, unlike totalReceived
 	hasReceived bool
-	// set when a read failed with a TLS alert before any data was received.
-	// In TLS 1.3 the client's handshake completes before the server verifies
-	// the client certificate, so a rejected certificate surfaces as an alert
-	// on the first read, before the server has processed any request.
+	// a TLS 1.3 alert ended the first read: the server refused the connection unread
 	rejectedBeforeFirstResponse bool
+	tls13                       bool
+	sentClientCert              bool
 
 	// histogram to adjust the buff size to optimal value over time
 	buffHist             *histogram.Log2
@@ -220,6 +219,7 @@ func NewConnection(policy *ClientPolicy, host *Host) (*Connection, Error) {
 	// Use version dependent clone function to clone the config
 	tlsConfig := policy.TlsConfig.Clone()
 	tlsConfig.ServerName = host.TLSName
+	tlsConfig.GetClientCertificate = recordClientCertificate(tlsConfig, &conn.sentClientCert)
 
 	sconn := tls.Client(conn.conn, tlsConfig)
 	if err := sconn.Handshake(); err != nil {
@@ -244,7 +244,54 @@ func NewConnection(policy *ClientPolicy, host *Host) (*Connection, Error) {
 	}
 
 	conn.conn = sconn
+	conn.tls13 = sconn.ConnectionState().Version == tls.VersionTLS13
 	return conn, nil
+}
+
+// recordClientCertificate chooses the client certificate as crypto/tls does and
+// records whether one was sent.
+func recordClientCertificate(cfg *tls.Config, sent *bool) func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	getCertificate, certificates := cfg.GetClientCertificate, cfg.Certificates
+	return func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert := new(tls.Certificate)
+		if getCertificate != nil {
+			c, err := getCertificate(cri)
+			if err != nil {
+				return nil, err
+			}
+			if c != nil {
+				cert = c
+			}
+		} else {
+			for i := range certificates {
+				if cri.SupportsCertificate(&certificates[i]) == nil {
+					cert = &certificates[i]
+					break
+				}
+			}
+		}
+		*sent = len(cert.Certificate) > 0
+		return cert, nil
+	}
+}
+
+// needsConfirmation reports whether the server may still refuse this
+// connection: under TLS 1.3 it checks the client certificate only after the
+// client's handshake, and without a login nothing has been read yet.
+func (ctn *Connection) needsConfirmation(policy *ClientPolicy) bool {
+	return ctn.tls13 && ctn.sentClientCert && !policy.RequiresAuthentication()
+}
+
+// confirmAccepted reads one info answer, so that a refused connection fails here
+// and not under a command.
+func (ctn *Connection) confirmAccepted(timeout time.Duration) Error {
+	if err := ctn.setTimeout(timeout, timeout); err != nil {
+		return err
+	}
+	if _, err := ctn.RequestInfo("node"); err != nil {
+		return newWrapNetworkError(err, "the server did not accept the TLS connection")
+	}
+	return nil
 }
 
 // Write writes the slice to the connection buffer.
@@ -314,7 +361,7 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 		return total, nil
 	}
 
-	ctn.rejectedBeforeFirstResponse = !ctn.hasReceived && isTLSAlert(err)
+	ctn.rejectedBeforeFirstResponse = ctn.tls13 && !ctn.hasReceived && isTLSAlert(err)
 	aerr = chainErrors(errToAerospikeErr(ctn, err), aerr)
 
 	if ctn.node != nil {
