@@ -16,6 +16,8 @@ package aerospike_test
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	as "github.com/aerospike/aerospike-client-go/v8"
@@ -282,4 +284,40 @@ var _ = gg.Describe("Security tests", func() {
 		})
 
 	}) // describe users
+})
+
+var _ = gg.Describe("Configuration file with security enabled", func() {
+
+	gg.BeforeEach(func() {
+		if !securityEnabled() {
+			gg.Skip("Needs an Enterprise server with security enabled.")
+		}
+	})
+
+	gg.It("lets a client using a configuration file reach a node it finds after startup", func() {
+		configPath := filepath.Join(gg.GinkgoT().TempDir(), "client.yaml")
+		gm.Expect(os.WriteFile(configPath, []byte("version: 1.2.0\nstatic:\n  client:\n    max_connections_per_node: 99\n"), 0o600)).To(gm.Succeed())
+		originalConfigURL := as.AEROSPIKE_CLIENT_CONFIG_URL
+		as.AEROSPIKE_CLIENT_CONFIG_URL = configPath
+		gg.DeferCleanup(func() { as.AEROSPIKE_CLIENT_CONFIG_URL = originalConfigURL })
+
+		policy := *clientPolicy
+		policy.FailIfNotConnected = false
+		policy.TendInterval = 100 * time.Millisecond
+		configClient, _ := as.NewClientWithPolicyAndHost(&policy, as.NewHost("127.0.0.1", 1))
+		gm.Expect(configClient).ToNot(gm.BeNil())
+		gg.DeferCleanup(configClient.Close)
+		gm.Expect(configClient.GetNodes()).To(gm.BeEmpty())
+
+		configClient.Cluster().AddSeeds(dbHosts)
+		gm.Eventually(func() int { return len(configClient.GetNodes()) }, "10s", "50ms").Should(
+			gm.BeNumerically(">", 0), "no node found after startup")
+
+		key, err := as.NewKey(*namespace, randString(50), randString(50))
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gm.Expect(configClient.Put(nil, key, as.BinMap{"bin": 1})).To(gm.Succeed())
+		record, err := configClient.Get(nil, key)
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gm.Expect(record.Bins["bin"]).To(gm.Equal(1))
+	})
 })

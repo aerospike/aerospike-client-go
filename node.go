@@ -49,10 +49,22 @@ const (
 
 // Node represents an Aerospike Database Server Node
 type Node struct {
-	cluster     *Cluster
-	name        string
-	host        *Host
-	hostName    string
+	cluster  *Cluster
+	name     string
+	host     *Host
+	hostName string
+	// failoverHostname is resolved again to find a failed node.
+	failoverHostname string
+	// moveAddress is the last move address tried, cleared on refresh.
+	// Refresh and the move never overlap, so it needs no lock.
+	moveAddress string
+	// advertisedHosts is the node's last advertised host list, as written, and
+	// advertisedDefaultPort its default port. Nil until first seen. Tend
+	// goroutine only.
+	advertisedHosts       []byte
+	advertisedDefaultPort int
+	// connectHost is the IP address the node was validated on and new connections dial.
+	connectHost *Host
 	aliases     iatomic.TypedVal[[]*Host]
 	stats       nodeStats
 	sessionInfo iatomic.TypedVal[*sessionInfo]
@@ -90,9 +102,11 @@ type Node struct {
 func newNode(cluster *Cluster, nv *nodeValidator) *Node {
 	clusterClientPolicy := cluster.clientPolicy.Load()
 	newNode := &Node{
-		cluster: cluster,
-		name:    nv.name,
-		host:    nv.primaryHost,
+		cluster:          cluster,
+		name:             nv.name,
+		host:             nv.primaryHost,
+		connectHost:      nv.connectHost,
+		failoverHostname: nv.failoverHostname,
 
 		features:      nv.features,
 		serverVersion: nv.serverVersion,
@@ -198,6 +212,7 @@ func (nd *Node) Refresh(peers *peers) Error {
 	}
 
 	nd.failures.Set(0)
+	nd.moveAddress = ""
 	peers.refreshCount.IncrementAndGet()
 	nd.referenceCount.IncrementAndGet()
 	nd.stats.TendsSuccessful.IncrementAndGet()
@@ -308,6 +323,10 @@ func (nd *Node) verifyPeersGeneration(infoMap map[string]string, peers *peers) E
 	}
 
 	peers.genChanged.Or(nd.peersGeneration.Get() != gen)
+	if nd.cluster.clientPolicy.Load().SeedOnlyCluster {
+		// sake for backward compatibility, not needed though for seed-only cluster
+		nd.peersGeneration.Set(gen)
+	}
 	return nil
 }
 
@@ -342,6 +361,10 @@ func (nd *Node) refreshPeers(peers *peers) {
 		return
 	}
 
+	for _, missingNodeName := range peerParser.missingAlternates {
+		logger.Logger.Error("%s", newAlternateAddressMissing(missingNodeName, nil))
+	}
+
 	// If node has no peers, it is suspected to be orphan
 	// if !nd.isOrphan.Get() {
 	if len(peerParser.peers) > 0 {
@@ -357,9 +380,11 @@ func (nd *Node) refreshPartitions(peers *peers, partitions partitionMap, freshly
 	// Do not refresh peers when node connection has already failed during this cluster tend iteration.
 	// Also, avoid "split cluster" case where this node thinks it's a 1-node cluster.
 	// Unchecked, such a node can dominate the partition map and cause all other
-	// nodes to be dropped.
+	// nodes to be dropped. A seed-only cluster does not read peers, so it has no
+	// peer count to check.
 	if !freshlyAdded {
-		if nd.failures.Get() > 0 || !nd.active.Get() || (nd.peersCount.Get() == 0 && peers.refreshCount.Get() > 1) {
+		seedOnlyCluster := nd.cluster.clientPolicy.Load().SeedOnlyCluster
+		if nd.failures.Get() > 0 || !nd.active.Get() || (!seedOnlyCluster && nd.peersCount.Get() == 0 && peers.refreshCount.Get() > 1) {
 			return
 		}
 	}
@@ -499,7 +524,7 @@ func (nd *Node) newConnection(overrideThreshold bool) (*Connection, Error) {
 	}
 
 	nd.stats.ConnectionsAttempts.IncrementAndGet()
-	conn, err := NewConnection(clusterClientPolicy, nd.host)
+	conn, err := NewConnection(clusterClientPolicy, nd.dialHost())
 	if err != nil {
 		nd.incrErrorCount()
 		nd.connectionCount.DecrementAndGet()
@@ -621,6 +646,14 @@ func (nd *Node) PutConnection(conn *Connection) {
 // InvalidateConnection closes and discards a connection from the pool.
 func (nd *Node) InvalidateConnection(conn *Connection) {
 	conn.Close()
+}
+
+// dialHost returns the address new connections to the node dial.
+func (nd *Node) dialHost() *Host {
+	if nd.connectHost != nil {
+		return nd.connectHost
+	}
+	return nd.host
 }
 
 // GetHost retrieves host for the node.

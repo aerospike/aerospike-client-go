@@ -15,10 +15,12 @@
 package aerospike
 
 import (
+	"bytes"
 	"fmt"
 	"maps"
-	"net"
+	"net/netip"
 	"runtime/debug"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,7 +50,7 @@ type Cluster struct {
 	// Only accessed within cluster tend goroutine.
 	nodesMap sm.Map[string, *Node]
 
-	// Active nodes in cluster.
+	// Active nodes.
 	nodes     iatomic.SyncVal[[]*Node]
 	stats     map[string]*nodeStats //host => stats
 	statsLock sync.Mutex
@@ -64,6 +66,36 @@ type Cluster struct {
 	infoPolicy          InfoPolicy
 	connectionThreshold iatomic.Int // number of parallel opening connections
 
+	// addressTranslator maps advertised addresses to dialable hosts; fixed at construction.
+	addressTranslator AddressTranslator
+
+	translatorName    string
+	translationOnMiss TranslationMissMode
+	// translationMisses counts advertised addresses the translator could not map.
+	// It is nil unless the user supplied the translator.
+	translationMisses *translationMisses
+	// viewChangeObserver is told when the cluster view changes so the translator can drop stale mappings.
+	// It is nil for built-in translators.
+	viewChangeObserver ClusterViewChangeObserver
+
+	// Periodic seed refresh, fixed at construction.
+	seedRefresher *seedRefresher
+
+	// viewChangeCount numbers the view changes reported to the observer.
+	viewChangeCount int64
+
+	// viewChanged is set when nodes join or leave or a node's advertised hosts change.
+	// The next notify clears it and calls the observer.
+	viewChanged iatomic.Bool
+
+	// initViewDone is set when NewCluster returns.
+	// Changes seen before then are cleared without calling the observer.
+	initViewDone iatomic.Bool
+
+	// validAddresses is the IP address each peer hostname last joined a node on.
+	// Written only on the cluster tend goroutine; read by peer validation during the tend.
+	validAddresses map[hostAndPort]netip.Addr
+
 	maxRetriesExceededCount   iatomic.Int // number of times the commands on this cluster were exceeded the specifiedmax retries
 	totalTimeoutExceededCount iatomic.Int // number of times the commands on this cluster were exceeded the specified total timeout
 
@@ -74,6 +106,10 @@ type Cluster struct {
 	tendChannel chan struct{}
 	closed      iatomic.Bool
 	tendCount   int
+
+	// initTendsDone closes when the startup tends return, and periodic tending and the translator release wait for it.
+	initTendsDone    chan struct{}
+	translatorClosed iatomic.Bool
 
 	supportsPartitionQuery iatomic.Bool // whether all nodes in the cluster support query by partition.
 
@@ -92,39 +128,70 @@ type Cluster struct {
 	clientModuleVersion string // e.g. v8.0.0, v8.1.0, etc."
 }
 
+// defaultSeedTLSNames fills each seed's missing TLS name from the cluster
+// name or the host name when TLS verification is on.
+func defaultSeedTLSNames(policy *ClientPolicy, hosts []*Host) []*Host {
+	if policy.TlsConfig == nil || policy.TlsConfig.InsecureSkipVerify {
+		return hosts
+	}
+
+	useClusterName := len(policy.ClusterName) > 0
+	named := make([]*Host, 0, len(hosts))
+	for _, host := range hosts {
+		hostCopy := *host
+		if hostCopy.TLSName == "" {
+			if useClusterName {
+				hostCopy.TLSName = policy.ClusterName
+			} else {
+				hostCopy.TLSName = host.Name
+			}
+		}
+		named = append(named, &hostCopy)
+	}
+	return named
+}
+
 // NewCluster generates a Cluster instance.
 func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, Error) {
 	loadedPolicy := policy.Load()
+
+	// A build that fails closes the plugins here. Once the seed refresher
+	// exists, it closes the provider.
+	var newCluster *Cluster
+	clusterBuilt := false
+	refresherOwnsProvider := false
+	defer func() {
+		if clusterBuilt {
+			return
+		}
+		if !refresherOwnsProvider {
+			closeSeedProvider(loadedPolicy.SeedProvider)
+		}
+		if newCluster != nil {
+			newCluster.afterStartupTends(newCluster.closeTranslator)
+		} else {
+			closeAddressTranslator(loadedPolicy.AddressTranslator)
+		}
+	}()
+
+	if policyErr := loadedPolicy.requirePluginDefaultsByValue(); policyErr != nil {
+		return nil, policyErr
+	}
+
 	// Validate the policy params
 	if loadedPolicy.MinConnectionsPerNode > loadedPolicy.ConnectionQueueSize {
 		panic("minimum number of connections specified in the ClientPolicy is bigger than total connection pool size")
 	}
 
 	// Default TLS names when TLS enabled.
-	newHosts := make([]*Host, 0, len(hosts))
-	if loadedPolicy.TlsConfig != nil && !loadedPolicy.TlsConfig.InsecureSkipVerify {
-		useClusterName := len(loadedPolicy.ClusterName) > 0
-
-		for _, host := range hosts {
-			nh := *host
-			if nh.TLSName == "" {
-				if useClusterName {
-					nh.TLSName = loadedPolicy.ClusterName
-				} else {
-					nh.TLSName = host.Name
-				}
-			}
-			newHosts = append(newHosts, &nh)
-		}
-		hosts = newHosts
-	}
+	hosts = defaultSeedTLSNames(loadedPolicy, hosts)
 
 	// Set a default Idle Timeout for the connection
 	if loadedPolicy.IdleTimeout <= 0 {
-		loadedPolicy.IdleTimeout = 55 * time.Second
+		loadedPolicy.IdleTimeout = defaultIdleTimeout
 	}
 
-	newCluster := &Cluster{
+	newCluster = &Cluster{
 		infoPolicy:   InfoPolicy{Timeout: loadedPolicy.Timeout},
 		tendChannel:  make(chan struct{}),
 		clientPolicy: policy,
@@ -143,6 +210,8 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 	newCluster.maxErrorCount.Set(loadedPolicy.MaxErrorRate)
 
 	newCluster.partitionWriteMap.Set(make(partitionMap))
+
+	newCluster.setAddressTranslator(loadedPolicy)
 
 	// setup auth info for cluster
 	if loadedPolicy.RequiresAuthentication() {
@@ -163,11 +232,36 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 		newCluster.password = *iatomic.NewSyncVal(hashedPass)
 	}
 
+	refresher, rerr := newSeedRefresher(loadedPolicy, hosts, func(seeds []*Host) {
+		if newCluster.closed.Get() {
+			return
+		}
+		newCluster.seeds.Set(defaultSeedTLSNames(loadedPolicy, seeds))
+	})
+	if rerr != nil {
+		return nil, rerr
+	}
+	refresherOwnsProvider = true
+	newCluster.seedRefresher = refresher
+
+	initialSeeds, rerr := refresher.start()
+	if rerr == nil && len(initialSeeds) == 0 && loadedPolicy.SeedProvider != nil {
+		rerr = refresher.noSeedLeft("returned no hosts and no seed host is left", nil)
+	}
+	if rerr != nil {
+		refresher.abort()
+		return nil, rerr
+	}
+	newCluster.seeds.Set(defaultSeedTLSNames(loadedPolicy, initialSeeds))
+	refresher.activate()
+
 	// try to seed connections for first use
 	err := newCluster.waitTillStabilized()
+	newCluster.initViewDone.Set(true)
 
 	// apply policy rules
 	if loadedPolicy.FailIfNotConnected && !newCluster.IsConnected() {
+		refresher.abort()
 		if err != nil {
 			return nil, err
 		}
@@ -175,6 +269,7 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 	}
 
 	// start up cluster maintenance go routine
+	refresher.markTending()
 	newCluster.wgTend.Add(1)
 	go newCluster.clusterBoss()
 
@@ -184,7 +279,33 @@ func NewCluster(policy *atomic.Pointer[ClientPolicy], hosts []*Host) (*Cluster, 
 		logger.Logger.Error("New cluster was not initialized successfully, but the client will keep trying to connect to the database. Error: %s", err.Error())
 	}
 
+	clusterBuilt = true
 	return newCluster, err
+}
+
+// afterStartupTends runs release now, or once the startup tends end.
+// It never blocks: Close runs inside NewCluster while they still tend.
+func (clstr *Cluster) afterStartupTends(release func()) {
+	initTendsDone := clstr.initTendsDone
+	if initTendsDone == nil {
+		release()
+		return
+	}
+	select {
+	case <-initTendsDone:
+		release()
+	default:
+		go func() {
+			<-initTendsDone
+			release()
+		}()
+	}
+}
+
+func (clstr *Cluster) closeTranslator() {
+	if clstr.translatorClosed.CompareAndToggle(false) {
+		closeAddressTranslator(clstr.addressTranslator)
+	}
 }
 
 // String implements the stringer interface
@@ -210,6 +331,12 @@ func (clstr *Cluster) clusterBoss() {
 	tendInterval := clstr.clientPolicy.Load().TendInterval
 	if tendInterval <= 10*time.Millisecond {
 		tendInterval = 10 * time.Millisecond
+	}
+
+	// Tends must not overlap, and startup tends can outlive NewCluster.
+	select {
+	case <-clstr.initTendsDone:
+	case <-clstr.tendChannel:
 	}
 
 Loop:
@@ -244,6 +371,8 @@ Loop:
 
 // AddSeeds adds new hosts to the cluster.
 // They will be added to the cluster on next tend call.
+// When a periodic SeedProvider is configured, the next seed refresh
+// replaces the seed list and hosts added here are dropped.
 func (clstr *Cluster) AddSeeds(hosts []*Host) {
 	clstr.seeds.Update(func(seeds []*Host) ([]*Host, error) {
 		seeds = append(seeds, hosts...)
@@ -270,7 +399,25 @@ func (clstr *Cluster) tend() Error {
 	// If active nodes don't exist, seed cluster.
 	if clientPolicy := clstr.clientPolicy.Load(); len(nodes) == 0 || (clientPolicy != nil && clientPolicy.SeedOnlyCluster && len(nodes) < clstr.GetSeedCount()) {
 		logger.Logger.Info("No nodes available; seeding...")
-		if newNodesFound, err := clstr.seedNodes(); !newNodesFound {
+		// The urgent refresh is for the next tend, so take this tend's seeds first.
+		seeds := clstr.seedSnapshot()
+		if len(nodes) == 0 {
+			clstr.seedRefresher.requestUrgentRefresh()
+		}
+		// Tend-mode discovery can leave an empty seed list after startup. There is
+		// nothing to connect to, so skip the seeding wait and let the provider refresh.
+		var newNodesFound bool
+		var err Error
+		if len(seeds) > 0 || !clstr.seedRefresher.refreshesOnTends() {
+			newNodesFound, err = clstr.seedNodes(seeds)
+		}
+		if !newNodesFound {
+			// Count this tend and run tend-mode discovery so a provider can
+			// refresh while the cluster stays empty. Thread-mode tendTick is a
+			// no-op, urgent already woke the loop when no node was left.
+			clstr.notifyClusterViewChanged()
+			clstr.tendCount++
+			clstr.seedRefresher.tendTick(clstr.tendCount)
 			return err
 		}
 
@@ -279,6 +426,7 @@ func (clstr *Cluster) tend() Error {
 	}
 
 	peers := newPeers(len(nodes)+16, 16)
+	var partMap iatomic.Guard[partitionMap]
 
 	seq.ParDo(nodes, func(node *Node) {
 		if err := node.Refresh(peers); err != nil {
@@ -286,8 +434,15 @@ func (clstr *Cluster) tend() Error {
 		}
 	})
 
+	for _, node := range nodes {
+		clstr.moveFailedNode(peers, node, &partMap)
+	}
+
+	// A seed-only cluster does not discover peers.
+	seedOnlyCluster := clstr.clientPolicy.Load().SeedOnlyCluster
+
 	// Refresh peers when necessary.
-	if peers.genChanged.Get() || len(peers.peers()) != nodeCountBeforeTend {
+	if !seedOnlyCluster && (peers.genChanged.Get() || len(peers.peers()) != nodeCountBeforeTend) {
 		// Refresh peers for all nodes that responded the first time even if only one node's peers changed.
 		peers.refreshCount.Set(0)
 
@@ -296,44 +451,19 @@ func (clstr *Cluster) tend() Error {
 		})
 	}
 
-	var partMap iatomic.Guard[partitionMap]
-
 	// find the first host that connects
-	seq.ParDo(peers.peers(), func(_peer *peer) {
+	candidates := peers.peers()
+	seq.ParDo(candidates, func(_peer *peer) {
 		if clstr.peerExists(peers, _peer) {
 			// Node already exists. Do not even try to connect to hosts.
 			return
 		}
+		clstr.validatePeer(peers, _peer)
+	})
 
-		seq.Do(_peer.hosts, func(host *Host) error {
-			// attempt connection to the host
-			nv := nodeValidator{seedOnlyCluster: clstr.clientPolicy.Load().SeedOnlyCluster}
-			if err := nv.validateNode(clstr, host); err != nil {
-				// IpMap/NLB fork: include the advertised peer node name so a
-				// failing peer can be correlated against server-side membership
-				// (asadm / `peers-clear-std`). `host` here is the post-IpMap target
-				// address; the pre-translation address is logged in peers_parser.go.
-				logger.Logger.Warn("Add node `%s` (peer node `%s`) failed: `%s`", host, _peer.nodeName, err)
-				return nil
-			}
-
-			// Must look for new node name in the unlikely event that node names do not agree.
-			if _peer.nodeName != nv.name {
-				logger.Logger.Warn("Peer node `%s` is different than actual node `%s` for host `%s`", _peer.nodeName, nv.name, host)
-			}
-
-			// Create new node.
-			node := clstr.createNode(&nv)
-			peers.addNode(nv.name, node)
-			partMap.InitDoVal(clstr.getPartitions().clone, func(partMap partitionMap) {
-				node.refreshPartitions(peers, partMap, true)
-			})
-
-			// Preventing duplicate entries.
-			if _peer.replaceNode != nil && !peers.containsNodeToRemove(_peer.replaceNode) {
-				peers.addNodesToRemove(_peer.replaceNode)
-			}
-			return seq.Break
+	seq.ParDo(clstr.addValidatedPeers(peers, candidates), func(node *Node) {
+		partMap.InitDoVal(clstr.getPartitions().clone, func(partMap partitionMap) {
+			node.refreshPartitions(peers, partMap, true)
 		})
 	})
 
@@ -346,16 +476,20 @@ func (clstr *Cluster) tend() Error {
 		}
 	})
 
-	if peers.genChanged.Get() {
+	if peers.genChanged.Get() || seedOnlyCluster {
 		clstr.findNodesToRemove(peers)
+	}
 
-		// Remove nodes in a batch.
-		nodesToRemove := peers.getNodesToRemove()
+	// Remove before add so addNodes does not skip a replacement that still
+	// has that name.
+	nodesToRemove := peers.getNodesToRemove()
+	if len(nodesToRemove) > 0 {
 		for i := range nodesToRemove {
 			logger.Logger.Debug("The following nodes will be removed: %s", nodesToRemove[i])
 		}
 		clstr.removeNodes(nodesToRemove)
 		clstr.aggregateNodeStats(nodesToRemove)
+		clstr.forgetValidAddresses(nodesToRemove)
 	}
 
 	// Add nodes in a batch.
@@ -383,6 +517,11 @@ func (clstr *Cluster) tend() Error {
 	}
 
 	clstr.aggregateNodeStats(clstr.GetNodes())
+
+	clstr.trackAdvertisedHosts(candidates)
+	clstr.notifyClusterViewChanged()
+
+	clstr.seedRefresher.tendTick(clstr.tendCount)
 
 	clusterClientPolicy := *clstr.clientPolicy.Load()
 	// Close the error rate window for all nodes every ErrorRateWindow tend iterations.
@@ -440,6 +579,416 @@ func (clstr *Cluster) statsCopy() map[string]nodeStats {
 	return res
 }
 
+func (clstr *Cluster) translate(nodeName, tlsName, host string, port int) (Host, Error) {
+	sourceList := SourceListStandard
+	if clstr.clientPolicy.Load().UseServicesAlternate {
+		sourceList = SourceListAlternate
+	}
+	return translate(clstr.addressTranslator, clstr.translationOnMiss, Endpoint{
+		NodeName:   nodeName,
+		TLSName:    tlsName,
+		Host:       host,
+		Port:       port,
+		SourceList: sourceList,
+	}, clstr.translationMisses, clstr.translationMisses != nil)
+}
+
+// setAddressTranslator uses the user's translator, or a static-map over IpMap
+// when none is set. Only a user-set translator warns on a pass_through miss
+// and has its translated port checked, so a client without discovery config
+// behaves as before.
+func (clstr *Cluster) setAddressTranslator(policy *ClientPolicy) {
+	translator := policy.AddressTranslator
+	if translator == nil {
+		translator = NewStaticMapAddressTranslator(policy.IpMap)
+	} else {
+		clstr.translationMisses = newTranslationMisses()
+	}
+	clstr.addressTranslator = translator
+	clstr.translatorName = translatorDisplayName(translator)
+	clstr.translationOnMiss = policy.TranslationOnMiss
+	if !isBuiltInTranslator(translator) {
+		clstr.viewChangeObserver = translator
+	}
+}
+
+// addValidatedPeers creates the nodes of the peers validated this tend and
+// returns them. A peer that validated as a node the cluster already holds, or
+// whose validated address or node name another validated peer shares, is not
+// added; neither side of a clash between peers is added. When peers validate
+// as the same node and one of them is advertised under that node's name, that
+// peer is added and the others are not, unless a peer that validated as a
+// different node shares its address. Runs on the tend
+// goroutine after validation, so the outcome does not depend on which peer
+// validated first.
+func (clstr *Cluster) addValidatedPeers(peers *peers, candidates []*peer) []*Node {
+	byAddress := make(map[hostAndPort][]*peer, len(candidates))
+	byName := make(map[string][]*peer, len(candidates))
+	for _, candidate := range candidates {
+		if nv := candidate.validated; nv != nil {
+			address := socketKey(nv.validatedSocket())
+			byAddress[address] = append(byAddress[address], candidate)
+			byName[nv.name] = append(byName[nv.name], candidate)
+		}
+	}
+
+	var added []*Node
+	for _, candidate := range candidates {
+		nv := candidate.validated
+		if nv == nil {
+			continue
+		}
+
+		address := socketKey(nv.validatedSocket())
+		if existing := clstr.findNodeByName(nv.name); existing != nil && existing.name != candidate.nodeName {
+			clstr.warnAddressCollision(candidate.nodeName, existing.name, nv.primaryHost)
+			continue
+		}
+		if owner := peerNamed(byName[nv.name], nv.name); owner != nil {
+			if owner != candidate {
+				clstr.warnAddressCollision(candidate.nodeName, owner.nodeName, nv.primaryHost)
+				continue
+			}
+			if other := otherPeerNamedOtherwise(byAddress[address], candidate, nv.name); other != nil {
+				clstr.warnAddressCollision(candidate.nodeName, other.nodeName, nv.primaryHost)
+				continue
+			}
+		} else {
+			if other := otherPeer(byAddress[address], candidate); other != nil {
+				clstr.warnAddressCollision(candidate.nodeName, other.nodeName, nv.primaryHost)
+				continue
+			}
+			if other := otherPeer(byName[nv.name], candidate); other != nil {
+				logger.Logger.Warn("Peer nodes %s and %s both validated as node %s. Neither is added", candidate.nodeName, other.nodeName, nv.name)
+				continue
+			}
+		}
+
+		node := clstr.createNode(nv)
+		peers.addNode(nv.name, node)
+		if nv.name == candidate.nodeName {
+			clstr.rememberValidAddress(nv)
+		}
+
+		// Preventing duplicate entries.
+		if candidate.replaceNode != nil && !peers.containsNodeToRemove(candidate.replaceNode) {
+			peers.addNodesToRemove(candidate.replaceNode)
+		}
+		added = append(added, node)
+	}
+	return added
+}
+
+// rememberValidAddress records the IP address nv joined a node on for the
+// hostname it was validated from, so that address is tried first next time.
+func (clstr *Cluster) rememberValidAddress(nv *nodeValidator) {
+	key, address, ok := hostnameJoinedOn(nv.failoverHostname, nv.connectHost)
+	if !ok {
+		return
+	}
+	if clstr.validAddresses == nil {
+		clstr.validAddresses = make(map[hostAndPort]netip.Addr)
+	}
+	clstr.validAddresses[key] = address
+}
+
+// forgets the address each removed node joined on, unless
+// its hostname has joined a node on another address since.
+func (clstr *Cluster) forgetValidAddresses(removed []*Node) {
+	for _, node := range removed {
+		key, address, ok := hostnameJoinedOn(node.failoverHostname, node.connectHost)
+		if ok && clstr.validAddresses[key] == address {
+			delete(clstr.validAddresses, key)
+		}
+	}
+}
+
+// returns the hostname and port a node was joined by, and the IP
+// address it joined on. ok is false when the node was not joined by a hostname.
+func hostnameJoinedOn(hostname string, connectHost *Host) (key hostAndPort, address netip.Addr, ok bool) {
+	if hostname == "" || connectHost == nil {
+		return
+	}
+	address, err := netip.ParseAddr(connectHost.Name)
+	if err != nil {
+		return
+	}
+	return hostAndPort{host: hostname, port: connectHost.Port}, socketIP(address), true
+}
+
+// lastValidAddressFirst moves the address host last joined a node on to the
+// front of aliases, keeping the resolver order of the rest.
+func (clstr *Cluster) lastValidAddressFirst(aliases []*Host, host *Host) []*Host {
+	last, exists := clstr.validAddresses[hostAndPort{host: host.Name, port: host.Port}]
+	if !exists {
+		return aliases
+	}
+	for i, alias := range aliases {
+		if address, err := netip.ParseAddr(alias.Name); err == nil && socketIP(address) == last {
+			ordered := make([]*Host, 0, len(aliases))
+			ordered = append(ordered, alias)
+			ordered = append(ordered, aliases[:i]...)
+			return append(ordered, aliases[i+1:]...)
+		}
+	}
+	return aliases
+}
+
+// otherPeer returns a peer in list other than self, or nil.
+func otherPeer(list []*peer, self *peer) *peer {
+	for _, candidate := range list {
+		if candidate != self {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// peerNamed returns the peer in list advertised under name, or nil.
+func peerNamed(list []*peer, name string) *peer {
+	for _, candidate := range list {
+		if candidate.nodeName == name {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// otherPeerNamedOtherwise returns a peer in list other than self that
+// validated as a node other than name, or nil.
+func otherPeerNamedOtherwise(list []*peer, self *peer, name string) *peer {
+	for _, candidate := range list {
+		if candidate != self && candidate.validated.name != name {
+			return candidate
+		}
+	}
+	return nil
+}
+
+// healthyNodeAt returns the node whose address or dialed address matches host
+// by sameHost, or nil. Only an active node without tend failures owns its
+// address, so a failing node does not block a newcomer or a move. The node
+// named skipNodeName is ignored.
+func (clstr *Cluster) healthyNodeAt(host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
+	return healthyNodeAmong(clstr.GetNodes(), host, skipNodeName, sameHost)
+}
+
+// healthyNodeThisTend is healthyNodeAt over the cluster and the nodes added so
+// far this tend.
+func (clstr *Cluster) healthyNodeThisTend(ps *peers, host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
+	if node := clstr.healthyNodeAt(host, skipNodeName, sameHost); node != nil {
+		return node
+	}
+	return healthyNodeAmong(slices.Collect(maps.Values(ps.nodes())), host, skipNodeName, sameHost)
+}
+
+// healthyNodeAmong is healthyNodeAt over the given nodes.
+func healthyNodeAmong(nodes []*Node, host *Host, skipNodeName string, sameHost func(h1, h2 *Host) bool) *Node {
+	for _, node := range nodes {
+		if node.name != skipNodeName && node.active.Get() && node.failures.Get() == 0 &&
+			(sameHost(node.host, host) || (node.connectHost != nil && sameHost(node.connectHost, host))) {
+			return node
+		}
+	}
+	return nil
+}
+
+func (clstr *Cluster) warnAddressCollision(nodeName, otherNodeName string, host *Host) {
+	logger.Logger.Warn("%s", newTranslationCollision(clstr.translatorName, nodeName, []sharedAddress{{host: host, owner: otherNodeName}}, nil))
+}
+
+// trackAdvertisedHosts records the host list each known node's peers entry
+// advertised, and marks the view changed when one differs from the last
+// recorded list. A node seen for the first time is recorded without a change.
+func (clstr *Cluster) trackAdvertisedHosts(candidates []*peer) {
+	for _, candidate := range candidates {
+		if candidate.advertised == nil {
+			continue
+		}
+		node := clstr.nodesMap.Get(candidate.nodeName)
+		if node == nil {
+			continue
+		}
+		if node.advertisedHosts != nil {
+			if sameAdvertisedHosts(node.advertisedHosts, node.advertisedDefaultPort, candidate.advertised, candidate.defaultPort) {
+				continue
+			}
+			clstr.viewChanged.Set(true)
+		}
+		// Clone: the candidate's list points into this tend's reply.
+		node.advertisedHosts = bytes.Clone(candidate.advertised)
+		node.advertisedDefaultPort = candidate.defaultPort
+	}
+}
+
+// sameAdvertisedHosts reports whether two bracketed host lists name the same
+// addresses and ports in order. A host without a port takes its list's default.
+func sameAdvertisedHosts(left []byte, leftDefaultPort int, right []byte, rightDefaultPort int) bool {
+	left, right = left[1:len(left)-1], right[1:len(right)-1]
+	for len(left) > 0 && len(right) > 0 {
+		var leftHost, rightHost []byte
+		leftHost, left = nextAdvertisedHost(left)
+		rightHost, right = nextAdvertisedHost(right)
+		leftAddress, leftPort := splitAdvertisedHost(leftHost, leftDefaultPort)
+		rightAddress, rightPort := splitAdvertisedHost(rightHost, rightDefaultPort)
+		if leftPort != rightPort || !bytes.Equal(leftAddress, rightAddress) {
+			return false
+		}
+	}
+	return len(left) == 0 && len(right) == 0
+}
+
+// nextAdvertisedHost splits the first host off a comma-separated host list.
+func nextAdvertisedHost(hosts []byte) (host, rest []byte) {
+	if comma := bytes.IndexByte(hosts, ','); comma >= 0 {
+		return hosts[:comma], hosts[comma+1:]
+	}
+	return hosts, nil
+}
+
+// splitAdvertisedHost returns a host's address and port, or defaultPort when none is written,
+// reading the port as plain unsigned digits.
+func splitAdvertisedHost(host []byte, defaultPort int) ([]byte, int) {
+	address, portText, hasPort := splitHost(host)
+	if !hasPort {
+		return address, defaultPort
+	}
+	port := 0
+	for _, digit := range portText {
+		port = port*10 + int(digit-'0')
+	}
+	return address, port
+}
+
+// notifyClusterViewChanged reports a pending view change to the observer, once
+// the client has been returned.
+func (clstr *Cluster) notifyClusterViewChanged() {
+	if clstr.viewChangeObserver == nil || !clstr.viewChanged.CompareAndToggle(true) || !clstr.initViewDone.Get() {
+		return
+	}
+
+	clstr.viewChangeCount++
+
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			logger.Logger.Warn("Address translator %s OnClusterViewChanged failed: %v", clstr.translatorName, recovered)
+		}
+	}()
+	clstr.viewChangeObserver.OnClusterViewChanged(clstr.viewChangeCount)
+}
+
+// moveFailedTends is the number of consecutive failed tends after which a
+// node is moved to another address of its hostname.
+const moveFailedTends = 3
+
+// moveFailedNode replaces a failing node with the same server name on
+// another address of the hostname it was created from. It tries one address
+// per tend, bounded by moveTimeout, so a dead or silent address cannot stall
+// the tend.
+func (clstr *Cluster) moveFailedNode(peers *peers, node *Node, partMap *iatomic.Guard[partitionMap]) {
+	if node.failures.Get() < moveFailedTends || !node.active.Get() {
+		return
+	}
+	hostname := moveHostname(node)
+	if hostname == "" {
+		return
+	}
+
+	addresses, err := lookupHost(hostname)
+	if err != nil || len(addresses) == 0 {
+		return
+	}
+
+	address := nextMoveAddress(addresses, node.moveAddress, node.dialHost().Name)
+	if address == "" {
+		return
+	}
+	node.moveAddress = address
+
+	clientPolicy := clstr.clientPolicy.Load()
+	host := NewHost(address, node.host.Port)
+	host.TLSName = node.host.TLSName
+	nv := nodeValidator{
+		aliases:          []*Host{host},
+		seedOnlyCluster:  clientPolicy.SeedOnlyCluster,
+		failoverHostname: node.failoverHostname,
+	}
+	if err := nv.validateMoveAddress(clstr, host, moveTimeout(clientPolicy)); err != nil {
+		logger.Logger.Debug("Address %s:%d of %s failed: %s", address, node.host.Port, hostname, err)
+		return
+	}
+	if nv.name != node.name {
+		logger.Logger.Debug("Address %s of %s is node %s, not node %s", nv.primaryHost, hostname, nv.name, node.name)
+		return
+	}
+	// Moves run before peers are parsed, so the nodes added so far this tend
+	// are earlier moves.
+	owner := clstr.healthyNodeThisTend(peers, nv.primaryHost, node.name, sameSocket)
+	if owner != nil {
+		clstr.warnAddressCollision(node.name, owner.name, nv.primaryHost)
+		return
+	}
+	if hostname == node.host.Name {
+		// A node joined by its advertised hostname keeps reporting it.
+		nv.primaryHost = node.host
+	}
+
+	replacement := clstr.createNode(&nv)
+	replacement.advertisedHosts = node.advertisedHosts
+	replacement.advertisedDefaultPort = node.advertisedDefaultPort
+	peers.addNode(node.name, replacement)
+	clstr.rememberValidAddress(&nv)
+	partMap.InitDoVal(clstr.getPartitions().clone, func(partitions partitionMap) {
+		replacement.refreshPartitions(peers, partitions, true)
+	})
+	if !peers.containsNodeToRemove(node) {
+		peers.addNodesToRemove(node)
+	}
+	logger.Logger.Info("Move node %s %s from %s to %s", node.name, hostname, node.dialHost(), replacement.dialHost())
+}
+
+// moveHostname returns the hostname a failing node is moved by: its failover
+// hostname, else its host when that is a hostname other than localhost.
+func moveHostname(node *Node) string {
+	if node.failoverHostname != "" {
+		return node.failoverHostname
+	}
+	if _, err := netip.ParseAddr(node.host.Name); err == nil || node.host.IsLocalhost() {
+		return ""
+	}
+	return node.host.Name
+}
+
+// nextMoveAddress returns the address after last in addresses, wrapping and
+// skipping current, or "" if there is none. last is matched by value because
+// DNS order can change between lookups.
+func nextMoveAddress(addresses []string, last, current string) string {
+	start := 0
+	for i, address := range addresses {
+		if sameAddressValue(address, last) {
+			start = i + 1
+			break
+		}
+	}
+	for i := range addresses {
+		address := addresses[(start+i)%len(addresses)]
+		if !sameAddressValue(address, current) {
+			return address
+		}
+	}
+	return ""
+}
+
+// moveTimeout bounds the dial, login and info requests of a move candidate so one
+// candidate fits in a tend: min(Timeout/2, TendInterval/2).
+func moveTimeout(policy *ClientPolicy) time.Duration {
+	timeout := policy.Timeout / 2
+	if half := policy.TendInterval / 2; half > 0 && (timeout <= 0 || half < timeout) {
+		timeout = half
+	}
+	return timeout
+}
+
 func (clstr *Cluster) peerExists(peers *peers, peer *peer) bool {
 	node := clstr.findNodeByName(peer.nodeName)
 
@@ -453,7 +1002,9 @@ func (clstr *Cluster) peerExists(peers *peers, peer *peer) bool {
 
 		for _, host := range peer.hosts {
 			if host.Port == node.host.Port {
-				if host.Name == node.host.Name || (node.hostName != "" && host.Name == node.hostName) {
+				// A node on a hostname with several addresses is moved by
+				// moveFailedNode only.
+				if host.Name == node.host.Name || (node.hostName != "" && host.Name == node.hostName) || (node.failoverHostname != "" && host.Name == node.failoverHostname) {
 					// Main node host is also the same as one of the peer hosts.
 					// Peer should not be added.
 					if host.IsLocalhost() {
@@ -489,12 +1040,18 @@ func (clstr *Cluster) peerExists(peers *peers, peer *peer) bool {
 // control as well.  Do not return an error since future
 // database requests may still succeed.
 func (clstr *Cluster) waitTillStabilized() Error {
-	count := -1
+	seen := map[int]bool{}
+	last := -1
 
 	doneCh := make(chan Error, 10)
 
+	initTendsDone := make(chan struct{})
+	clstr.initTendsDone = initTendsDone
+
 	// will run until the cluster is stabilized
 	go func() {
+		defer close(initTendsDone)
+
 		var err Error
 		for !clstr.closed.Get() {
 			if err = clstr.tend(); err != nil {
@@ -507,15 +1064,19 @@ func (clstr *Cluster) waitTillStabilized() Error {
 				logger.Logger.Warn("%s", err.Error())
 			}
 
-			// Check to see if cluster has changed since the last Tend().
-			// If not, assume cluster has stabilized and return.
-			if count == len(clstr.GetNodes()) {
+			// Stop at a node count already seen: either nothing changed since the last
+			// Tend(), or the count is flapping, e.g. a node behind a load balancer.
+			count := len(clstr.GetNodes())
+			if seen[count] {
+				if count != last {
+					logger.Logger.Warn("Node count did not settle during cluster start (%d after %d); continuing with %d nodes. A node may be flapping, e.g. behind a load balancer", count, last, count)
+				}
 				break
 			}
+			seen[count] = true
+			last = count
 
 			time.Sleep(time.Millisecond)
-
-			count = len(clstr.GetNodes())
 		}
 
 		// Close() ran before clusterBoss started, so nothing else will close these nodes.
@@ -531,11 +1092,13 @@ func (clstr *Cluster) waitTillStabilized() Error {
 	select {
 	case <-time.After(clusterClientPolicy.Timeout):
 		if clusterClientPolicy.FailIfNotConnected {
+			clstr.seedRefresher.abort()
 			clstr.Close()
 		}
 		return ErrTimeout.err()
 	case err := <-doneCh:
 		if err != nil && clusterClientPolicy.FailIfNotConnected {
+			clstr.seedRefresher.abort()
 			clstr.Close()
 		}
 		return err
@@ -559,27 +1122,46 @@ func (clstr *Cluster) getPartitions() partitionMap {
 	return clstr.partitionWriteMap.Get()
 }
 
-// discoverSeeds will lookup the seed hosts and convert seed hosts
-// to IP addresses.
-func discoverSeedIPs(seeds []*Host) (res []*Host) {
+// seedTarget is one address to dial from a seed, with the seed hostname it came from.
+type seedTarget struct {
+	host             *Host
+	failoverHostname string
+}
+
+func (seed seedTarget) String() string {
+	if seed.host == nil {
+		return ""
+	}
+	return seed.host.String()
+}
+
+// discoverSeedIPs expands each seed to addresses and keeps the hostname
+// beside each IP so those addresses still seed in parallel.
+func discoverSeedIPs(seeds []*Host) []seedTarget {
+	var res []seedTarget
 	for _, seed := range seeds {
-		addresses, err := net.LookupHost(seed.Name)
+		if _, err := netip.ParseAddr(seed.Name); err == nil {
+			host := *seed
+			res = append(res, seedTarget{host: &host})
+			continue
+		}
+
+		addresses, err := lookupHost(seed.Name)
 		if err != nil {
 			continue
 		}
 
 		for i := range addresses {
-			h := *seed
-			h.Name = addresses[i]
-			res = append(res, &h)
+			host := *seed
+			host.Name = addresses[i]
+			res = append(res, seedTarget{host: &host, failoverHostname: seed.Name})
 		}
 	}
-
 	return res
 }
 
-// Adds seeds to the cluster
-func (clstr *Cluster) seedNodes() (newSeedsFound bool, errChain Error) {
+// seedSnapshot returns a copy of the current seed list.
+func (clstr *Cluster) seedSnapshot() []*Host {
 	// Must copy array reference for copy on write semantics to work.
 	seedArrayCopy, _ := clstr.seeds.GetSyncedVia(func(seeds []*Host) ([]*Host, error) {
 		seedsCopy := make([]*Host, len(seeds))
@@ -587,7 +1169,11 @@ func (clstr *Cluster) seedNodes() (newSeedsFound bool, errChain Error) {
 
 		return seedsCopy, nil
 	})
+	return seedArrayCopy
+}
 
+// Adds seeds to the cluster
+func (clstr *Cluster) seedNodes(seedArrayCopy []*Host) (newSeedsFound bool, errChain Error) {
 	// discover seed IPs from DNS or Load Balancers
 	seedArray := discoverSeedIPs(seedArrayCopy)
 
@@ -599,12 +1185,19 @@ func (clstr *Cluster) seedNodes() (newSeedsFound bool, errChain Error) {
 	clusterClientPolicy := clstr.clientPolicy.Load()
 	// Add all nodes at once to avoid copying entire array multiple times.
 	for i, seed := range seedArray {
-		go func(index int, seed *Host) {
+		go func(index int, seed seedTarget) {
 			nodesToAdd := make(nodesToAddT, 128)
-			nv := nodeValidator{seedOnlyCluster: clusterClientPolicy.SeedOnlyCluster}
-			err := nv.seedNodes(clstr, seed, nodesToAdd)
+			nv := nodeValidator{
+				seedOnlyCluster:  clusterClientPolicy.SeedOnlyCluster,
+				failoverHostname: seed.failoverHostname,
+			}
+			err := nv.seedNodes(clstr, seed.host, nodesToAdd)
 			if err != nil {
-				logger.Logger.Warn("Seed %s failed: %s", seed.String(), err.Error())
+				logSeedFailure := logger.Logger.Warn
+				if err.Matches(types.ALTERNATE_ADDRESS_MISSING) {
+					logSeedFailure = logger.Logger.Error
+				}
+				logSeedFailure("Seed %s failed: %s", seed.host.String(), err.Error())
 				errChan <- err
 				return
 			}
@@ -665,11 +1258,7 @@ func (clstr *Cluster) addAlias(host *Host, node *Node) {
 
 func (clstr *Cluster) findNodesToRemove(peers *peers) {
 	refreshCount := peers.refreshCount.Get()
-
-	if clstr.clientPolicy.Load().SeedOnlyCluster {
-		// Don't remove any node even if its bad or inactive.
-		return
-	}
+	seedOnlyCluster := clstr.clientPolicy.Load().SeedOnlyCluster
 
 	nodes := clstr.GetNodes()
 	var numberOfOrphans int64
@@ -682,6 +1271,11 @@ func (clstr *Cluster) findNodesToRemove(peers *peers) {
 			if !peers.containsNodeToRemove(node) {
 				peers.addNodesToRemove(node)
 			}
+			continue
+		}
+
+		// A seed-only cluster keeps a seed that fails.
+		if seedOnlyCluster {
 			continue
 		}
 
@@ -758,6 +1352,7 @@ func (clstr *Cluster) addNodes(nodesToAdd map[string]*Node) {
 	// update features for all nodes
 	defer clstr.updateClusterFeatures()
 
+	var changed bool
 	clstr.nodes.Update(func(nodes []*Node) ([]*Node, error) {
 		if clientPolicy := clstr.clientPolicy.Load(); clientPolicy != nil && clientPolicy.SeedOnlyCluster && clstr.GetSeedCount() == len(nodes) {
 			// Don't add new nodes.
@@ -768,6 +1363,7 @@ func (clstr *Cluster) addNodes(nodesToAdd map[string]*Node) {
 			if node != nil && !clstr.findNodeName(nodes, node.name) {
 				logger.Logger.Debug("Adding node %s (%s) to the cluster.", node.name, node.host.String())
 				nodes = append(nodes, node)
+				changed = true
 			}
 		}
 
@@ -786,6 +1382,9 @@ func (clstr *Cluster) addNodes(nodesToAdd map[string]*Node) {
 
 		return nodes, nil
 	})
+	if changed && clstr.viewChangeObserver != nil {
+		clstr.viewChanged.Set(true)
+	}
 }
 
 func (clstr *Cluster) removeNodes(nodesToRemove []*Node) {
@@ -809,6 +1408,7 @@ func (clstr *Cluster) removeNodes(nodesToRemove []*Node) {
 	}
 
 	// Remove all nodes at once to avoid copying entire array multiple times.
+	var changed bool
 	clstr.nodes.Update(func(nodes []*Node) ([]*Node, error) {
 		nlist := make([]*Node, 0, len(nodes))
 		nlist = append(nlist, nodes...)
@@ -827,8 +1427,12 @@ func (clstr *Cluster) removeNodes(nodesToRemove []*Node) {
 			}
 		}
 
+		changed = len(newNodes) < len(nodes)
 		return newNodes, nil
 	})
+	if changed && clstr.viewChangeObserver != nil {
+		clstr.viewChanged.Set(true)
+	}
 
 }
 
@@ -927,9 +1531,16 @@ func (clstr *Cluster) Close() {
 		// wait until tend is over
 		clstr.wgTend.Wait()
 
-		// remove node references from the partition table
-		// to allow GC to work its magic. Leaks otherwise.
-		clstr.getPartitions().cleanup()
+		if clstr.seedRefresher != nil {
+			clstr.seedRefresher.close()
+		}
+		// A startup tend may still use the partition table and translator.
+		clstr.afterStartupTends(func() {
+			// remove node references from the partition table
+			// to allow GC to work its magic. Leaks otherwise.
+			clstr.getPartitions().cleanup()
+			clstr.closeTranslator()
+		})
 	}
 }
 

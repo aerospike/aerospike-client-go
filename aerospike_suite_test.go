@@ -82,9 +82,8 @@ func initTestVars() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	logger := log.New(&buf, "", log.LstdFlags|log.Lshortfile)
 	logger.SetOutput(os.Stdout)
-	asl.Logger.SetLogger(logger)
-
 	if *debug {
+		as.SetSuiteLogOutput(logger)
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
@@ -127,6 +126,7 @@ func initTestVars() {
 	}
 
 	printConnectedNodes(client)
+	expectDiscoveredNodes(client)
 
 	defaultBatchPolicy := newSuiteBatchPolicy()
 	defaultWritePolicy := as.NewWritePolicy(0, 0)
@@ -178,12 +178,30 @@ func printConnectedNodes(client *as.Client) {
 	}
 }
 
+func expectDiscoveredNodes(client *as.Client) {
+	want := strings.TrimSpace(os.Getenv("AEROSPIKE_TEST_EXPECT_NODES"))
+	if want == "" {
+		return
+	}
+	n, err := strconv.Atoi(want)
+	if err != nil || n < 1 {
+		log.Fatalf("AEROSPIKE_TEST_EXPECT_NODES=%q, want a positive integer", want)
+	}
+	if got := len(client.GetNodes()); got != n {
+		log.Fatalf("client discovered %d nodes, want %d", got, n)
+	}
+}
+
+func skipSuiteConnect() bool {
+	return os.Getenv("AEROSPIKE_TEST_SKIP_SUITE_CLIENT") != ""
+}
+
 func TestMain(m *testing.M) {
 	rand.Seed(time.Now().UnixNano())
 	flag.Parse()
-
-	// setup the client object
-	initTestVars()
+	if !skipSuiteConnect() {
+		initTestVars()
+	}
 	os.Exit(m.Run())
 }
 
