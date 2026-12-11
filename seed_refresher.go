@@ -393,6 +393,12 @@ func (refresher *seedRefresher) markTending() {
 	refresher.tending.Set(true)
 }
 
+// refreshesOnTends reports whether a periodic provider refreshes on the tend
+// goroutine, after the startup tends.
+func (refresher *seedRefresher) refreshesOnTends() bool {
+	return refresher != nil && refresher.periodic && refresher.executionMode == DiscoveryExecutionTend && refresher.tending.Get()
+}
+
 // requestUrgentRefresh wakes the thread-mode loop so a client with no nodes
 // does not wait out the refresh interval. It is honoured at most once per
 // refresh interval and does nothing while a refresh runs. It never blocks;

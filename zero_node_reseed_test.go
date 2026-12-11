@@ -126,6 +126,32 @@ var _ = gg.Describe("Zero-node re-seed", gg.Label("discovery"), func() {
 		gm.Expect(client.GetNodes()).To(gm.HaveLen(0))
 	})
 
+	gg.It("does not wait out the timeout when a replace refresh leaves no seed and still refreshes the provider", func() {
+		provider := &scriptedSeedProvider{
+			results:  [][]*Host{{}},
+			periodic: true,
+			deadline: true,
+		}
+		clientPolicy := policy(provider, DiscoveryExecutionTend, time.Hour)
+		clientPolicy.SeedMergePolicy = SeedMergePolicyReplace
+		clientPolicy.TendInterval = time.Hour
+		clientPolicy.Timeout = 2 * time.Second
+		client := newZeroNodeClient(clientPolicy, deadSeed)
+		// Startup keeps the seeding wait and can outlast NewClient; tend only after it, as the tend goroutine does.
+		gm.Eventually(client.cluster.initTendsDone, "10s").Should(gm.BeClosed())
+
+		_ = client.cluster.tend()
+		gm.Expect(client.cluster.GetSeedCount()).To(gm.BeZero(), "the replace refresh did not publish the empty discovery result")
+		callsBefore := provider.calls.Load()
+
+		began := time.Now()
+		_ = client.cluster.tend()
+
+		gm.Expect(time.Since(began)).To(gm.BeNumerically("<", clientPolicy.Timeout/2), "the tend waited for replies from an empty seed list")
+		gm.Expect(provider.calls.Load()).To(gm.Equal(callsBefore + 1))
+		gm.Expect(client.GetNodes()).To(gm.HaveLen(0))
+	})
+
 	gg.It("re-seeds from the snapshot in hand in thread mode without waiting for the refresh interval", func() {
 		seed, accepts := listeningSeed()
 		provider := &scriptedSeedProvider{

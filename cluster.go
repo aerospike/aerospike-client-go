@@ -404,7 +404,14 @@ func (clstr *Cluster) tend() Error {
 		if len(nodes) == 0 {
 			clstr.seedRefresher.requestUrgentRefresh()
 		}
-		if newNodesFound, err := clstr.seedNodes(seeds); !newNodesFound {
+		// Tend-mode discovery can leave an empty seed list after startup. There is
+		// nothing to connect to, so skip the seeding wait and let the provider refresh.
+		var newNodesFound bool
+		var err Error
+		if len(seeds) > 0 || !clstr.seedRefresher.refreshesOnTends() {
+			newNodesFound, err = clstr.seedNodes(seeds)
+		}
+		if !newNodesFound {
 			// Count this tend and run tend-mode discovery so a provider can
 			// refresh while the cluster stays empty. Thread-mode tendTick is a
 			// no-op, urgent already woke the loop when no node was left.
