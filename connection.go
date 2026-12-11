@@ -33,6 +33,9 @@ import (
 
 const _BUFF_ADJUST_INTERVAL = 5 * time.Second
 
+// defaultDialTimeout applies when no connect timeout is set.
+const defaultDialTimeout = 5 * time.Second
+
 // pooled connections used more recently than this are not probed at checkout
 const _PEER_PROBE_MIN_IDLE = 10 * time.Millisecond
 
@@ -165,16 +168,9 @@ func errToAerospikeErr(conn *Connection, err error) (aerr Error) {
 // If the connection is not established in the specified timeout,
 // an error will be returned
 func newConnection(address string, timeout time.Duration) (*Connection, Error) {
-	newConn := &Connection{dataBuffer: buffPool.Get(DefaultBufferSize)}
-	newConn.buffHist = histogram.NewLog2(32)
-	newConn.bufferAdjustDeadline = time.Now().Add(_BUFF_ADJUST_INTERVAL)
-	newConn.origDataBuffer = newConn.dataBuffer
-
-	runtime.SetFinalizer(newConn, connectionFinalizer)
-
 	// don't wait indefinitely
 	if timeout == 0 {
-		timeout = 5 * time.Second
+		timeout = defaultDialTimeout
 	}
 
 	conn, err := net.DialTimeout("tcp", address, timeout)
@@ -182,6 +178,18 @@ func newConnection(address string, timeout time.Duration) (*Connection, Error) {
 		logger.Logger.Debug("Connection to address `%s` failed to establish with error: %s", address, err.Error())
 		return nil, errToAerospikeErr(nil, err)
 	}
+	return adoptSocket(conn, timeout)
+}
+
+// adoptSocket wraps an established socket in a Connection that owns it.
+func adoptSocket(conn net.Conn, timeout time.Duration) (*Connection, Error) {
+	newConn := &Connection{dataBuffer: buffPool.Get(DefaultBufferSize)}
+	newConn.buffHist = histogram.NewLog2(32)
+	newConn.bufferAdjustDeadline = time.Now().Add(_BUFF_ADJUST_INTERVAL)
+	newConn.origDataBuffer = newConn.dataBuffer
+
+	runtime.SetFinalizer(newConn, connectionFinalizer)
+
 	newConn.conn = conn
 	newConn.peerProbe = newSocketProbe(conn)
 	newConn.limitReader = &io.LimitedReader{R: conn, N: 0}
@@ -205,7 +213,25 @@ func NewConnection(policy *ClientPolicy, host *Host) (*Connection, Error) {
 	if err != nil {
 		return nil, err
 	}
+	return startTLS(conn, policy, host, address)
+}
 
+// newConnectionFromSocket sets up a connection over a socket already connected to host,
+// with the same timeout and TLS as NewConnection.
+func newConnectionFromSocket(policy *ClientPolicy, host *Host, socket net.Conn) (*Connection, Error) {
+	timeout := policy.Timeout
+	if timeout == 0 {
+		timeout = defaultDialTimeout
+	}
+	conn, err := adoptSocket(socket, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return startTLS(conn, policy, host, socket.RemoteAddr().String())
+}
+
+// startTLS performs the TLS handshake on conn when the policy asks for it.
+func startTLS(conn *Connection, policy *ClientPolicy, host *Host, address string) (*Connection, Error) {
 	if policy.TlsConfig == nil {
 		return conn, nil
 	}
@@ -238,6 +264,21 @@ func NewConnection(policy *ClientPolicy, host *Host) (*Connection, Error) {
 
 	conn.conn = sconn
 	return conn, nil
+}
+
+// remoteHost returns the IP address and port the connection is connected to, keeping host's TLS name.
+func (ctn *Connection) remoteHost(host *Host) *Host {
+	remote, ok := ctn.conn.RemoteAddr().(*net.TCPAddr)
+	if !ok {
+		return host
+	}
+	address := remote.IP.String()
+	if remote.Zone != "" {
+		address += "%" + remote.Zone
+	}
+	remoteHost := NewHost(address, remote.Port)
+	remoteHost.TLSName = host.TLSName
+	return remoteHost
 }
 
 // Write writes the slice to the connection buffer.

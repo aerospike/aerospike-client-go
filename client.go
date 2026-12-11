@@ -160,7 +160,10 @@ func NewClientWithPolicyAndHost(policy *ClientPolicy, hosts ...*Host) (*Client, 
 	clientPolicy.Store(getUsableClientPolicy(policy, dynConfig))
 
 	cluster, err := NewCluster(clientPolicy, hosts)
-	if err != nil && clientPolicy.Load().FailIfNotConnected {
+	if err != nil && (clientPolicy.Load().FailIfNotConnected || cluster == nil) {
+		if dynConfig != nil {
+			dynConfig.Close()
+		}
 		logger.Logger.Debug("Failed to connect to host(s): %v; error: %s", hosts, err)
 		return nil, err
 	}

@@ -1,0 +1,68 @@
+name: Discovery integration
+
+# TLS certificate matching and the discovery providers are EE jobs. TLS matching runs in the
+# aerospike-client-conformance tls-matching test environment, one Enterprise server per
+# certificate case. The AWS EC2 tag and DNS providers run in the aws-tags and dns test
+# environments against Enterprise servers (discovery-providers.yaml).
+# Both run on same-repo pull requests, on push and on workflow_dispatch. Fork pull
+# requests do not receive FEATURES_CONF, so the gate job reports them as skipped
+# layers instead. The gate also reports L3 (kind plus operator, discovery-k8s.yaml).
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+  push:
+    branches:
+      - stage
+  workflow_dispatch:
+
+jobs:
+  # The only place this workflow decides the enterprise gate, so a skip and its report cannot drift apart.
+  gate:
+    name: Skipped layers
+    runs-on: ${{ vars.BUILD_CONTAINER_DISTRO_VERSION }}
+    outputs:
+      enterprise: ${{ steps.gate.outputs.enterprise }}
+    steps:
+      - name: Decide the enterprise gate
+        id: gate
+        env:
+          ENTERPRISE: >-
+            ${{
+              github.event_name == 'push'
+              || github.event_name == 'workflow_dispatch'
+              || github.event.pull_request.head.repo.full_name == github.repository
+            }}
+        run: |
+          set -euo pipefail
+          layers='[]'
+          if [[ "${ENTERPRISE}" != true ]]; then
+            layers=$(jq -cn '[{layer: "TLS certificate matching", tests: "certificate name matching against Enterprise servers", reason: "fork pull requests get no FEATURES_CONF"},{layer: "Discovery providers", tests: "AWS EC2 tag and DNS seed discovery against Enterprise clusters", reason: "fork pull requests get no FEATURES_CONF"},{layer: "L3", tests: "kind plus operator shared-endpoint pass-through and scale", reason: "fork pull requests get no FEATURES_CONF"},{layer: "L3 TLS", tests: "kind plus operator tls-name", reason: "fork pull requests get no FEATURES_CONF"},{layer: "L3 networkLoadBalancer", tests: "kind plus operator networkLoadBalancer pass-through, pod reschedule, recreated Node and tls-name", reason: "fork pull requests get no FEATURES_CONF"}]')
+          fi
+          echo "enterprise=${ENTERPRISE}" >> "${GITHUB_OUTPUT}"
+          echo "layers=${layers}" >> "${GITHUB_OUTPUT}"
+
+      - name: Report skipped layers
+        uses: aerospike/aerospike-client-conformance/.github/actions/report-skipped-layers@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+        with:
+          layers: ${{ steps.gate.outputs.layers }}
+
+  tls-matching:
+    name: TLS certificate matching
+    needs: gate
+    if: needs.gate.outputs.enterprise == 'true'
+    uses: ./.github/workflows/tls-matching.yaml
+    with:
+      server-tag: 8.2.0.0
+    secrets: inherit
+
+  providers:
+    name: Discovery providers
+    needs: gate
+    if: needs.gate.outputs.enterprise == 'true'
+    uses: ./.github/workflows/discovery-providers.yaml
+    with:
+      server-tag: 8.2.0.0
+    secrets: inherit

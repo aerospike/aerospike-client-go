@@ -483,6 +483,8 @@ var _ = gg.Describe("Aerospike Node Tests", func() {
 				// Create new client with circuit breaker disabled
 				disabledPolicy := as.NewClientPolicy()
 				disabledPolicy.TlsConfig = tlsConfig
+				disabledPolicy.User = *user
+				disabledPolicy.Password = *password
 				disabledPolicy.MaxErrorRate = 0 // Disable circuit breaker
 				disabledPolicy.UseServicesAlternate = *UseServicesAlternate
 

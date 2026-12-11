@@ -1,0 +1,94 @@
+name: Discovery L3 kind
+
+# Runs each l3-kind profile of aerospike-client-conformance against this commit
+# through the L5 driver, one job per entry of .github/discovery/l3-kind-profiles.json.
+# Every profile needs the Enterprise feature key (FEATURES_CONF), which fork
+# pull requests do not get.
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches:
+      - stage
+  push:
+    branches:
+      - stage
+  workflow_dispatch:
+
+jobs:
+  gate:
+    name: Skipped layers
+    runs-on: ${{ vars.BUILD_CONTAINER_DISTRO_VERSION }}
+    outputs:
+      enterprise: ${{ steps.gate.outputs.enterprise }}
+    steps:
+      - name: Decide the enterprise gate
+        id: gate
+        env:
+          ENTERPRISE: >-
+            ${{
+              github.event_name == 'push'
+              || github.event_name == 'workflow_dispatch'
+              || github.event.pull_request.head.repo.full_name == github.repository
+            }}
+        run: |
+          set -euo pipefail
+          layers='[]'
+          if [[ "${ENTERPRISE}" != true ]]; then
+            layers=$(jq -cn '[{layer: "L3 kind", tests: "every l3-kind profile", reason: "fork pull requests get no FEATURES_CONF"}]')
+          fi
+          echo "enterprise=${ENTERPRISE}" >> "${GITHUB_OUTPUT}"
+          echo "layers=${layers}" >> "${GITHUB_OUTPUT}"
+
+      - name: Report skipped layers
+        uses: aerospike/aerospike-client-conformance/.github/actions/report-skipped-layers@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+        with:
+          layers: ${{ steps.gate.outputs.layers }}
+
+  profiles:
+    name: Profiles
+    runs-on: ${{ vars.BUILD_CONTAINER_DISTRO_VERSION }}
+    outputs:
+      profiles: ${{ steps.profiles.outputs.profiles }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .github/discovery/l3-kind-profiles.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: List one entry per profile
+        id: profiles
+        run: |
+          set -euo pipefail
+          profiles=$(jq -c '[.[] | del(.profiles) as $setup | .profiles[] | $setup + {profile: .}]' \
+            .github/discovery/l3-kind-profiles.json)
+          echo "profiles=${profiles}" >> "${GITHUB_OUTPUT}"
+
+  l3-kind:
+    name: L3 kind (${{ matrix.profile }})
+    needs: [gate, profiles]
+    if: needs.gate.outputs.enterprise == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.profiles.outputs.profiles) }}
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    with:
+      client-repository: ${{ github.repository }}
+      commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      manifest: test/discovery/l5-aws.manifest
+      profile: ${{ matrix.profile }}
+      ako-version: ${{ matrix.ako-version }}
+      ako-helm-repo: ${{ matrix.ako-helm-repo }}
+      cluster-chart-version: ${{ matrix.cluster-chart-version }}
+      conformance-ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
+    secrets:
+      FEATURES_CONF: ${{ secrets.FEATURES_CONF }}

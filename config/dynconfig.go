@@ -64,9 +64,13 @@ type DynamicConfig struct {
 
 type Client struct {
 	// static config
-	ConfigInterval        *int `yaml:"config_interval"`
-	ConnectionQueueSize   *int `yaml:"max_connections_per_node"`
-	MinConnectionsPerNode *int `yaml:"min_connections_per_node"`
+	ConfigInterval        *int               `yaml:"config_interval"`
+	ConnectionQueueSize   *int               `yaml:"max_connections_per_node"`
+	MinConnectionsPerNode *int               `yaml:"min_connections_per_node"`
+	IpMap                 *map[string]string `yaml:"ip_map"`
+	UseServicesAlternate  *bool              `yaml:"use_services_alternate"`
+	Discovery             *DiscoveryConfig   `yaml:"discovery"`
+	Translation           *TranslationConfig `yaml:"translation"`
 
 	// dynamic config
 	IdleTimeout         *int    `yaml:"max_socket_idle"`
@@ -79,6 +83,88 @@ type Client struct {
 	TendInterval        *int    `yaml:"tend_interval"`
 	UseServiceAlternate *bool   `yaml:"use_service_alternate"`
 	ApplicationId       *string `yaml:"app_id"`
+}
+
+// DiscoveryConfig holds the static.client.discovery keys. Values are raw
+// tokens, the client parses and validates them when the policy is built.
+type DiscoveryConfig struct {
+	Provider              *string        `yaml:"provider"`
+	MergePolicy           *string        `yaml:"merge_policy"`
+	ExecutionMode         *string        `yaml:"execution_mode"`
+	RefreshIntervalMs     *int           `yaml:"refresh_interval_ms"`
+	RefreshTimeoutMs      *int           `yaml:"refresh_timeout_ms"`
+	TendRefreshDeadlineMs *int           `yaml:"tend_refresh_deadline_ms"`
+	DNS                   *DnsConfig     `yaml:"dns"`
+	AWS                   *AwsConfig     `yaml:"aws"`
+	Options               map[string]any `yaml:"-"`
+}
+
+// DnsConfig holds static.client.discovery.dns.
+type DnsConfig struct {
+	Names      *[]string `yaml:"names"`
+	RecordType *string   `yaml:"record_type"`
+	Port       *int      `yaml:"port"`
+	TLSName    *string   `yaml:"tls_name"`
+	TimeoutMs  *int      `yaml:"timeout_ms"`
+	Servers    *[]string `yaml:"servers"`
+}
+
+// AwsConfig holds static.client.discovery.aws.
+type AwsConfig struct {
+	Region       *string      `yaml:"region"`
+	Filters      *[]AwsFilter `yaml:"filters"`
+	AddressField *string      `yaml:"address_field"`
+	Port         *int         `yaml:"port"`
+	TLSName      *string      `yaml:"tls_name"`
+	TimeoutMs    *int         `yaml:"timeout_ms"`
+	Endpoint     *string      `yaml:"endpoint"`
+}
+
+// AwsFilter is one static.client.discovery.aws.filters entry.
+type AwsFilter struct {
+	Name   *string   `yaml:"name"`
+	Values *[]string `yaml:"values"`
+}
+
+// UnmarshalYAML decodes the declared keys and collects Options: every key of
+// the block except provider, for a provider registered by name.
+func (discovery *DiscoveryConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain DiscoveryConfig
+	if err := value.Decode((*plain)(discovery)); err != nil {
+		return err
+	}
+	discovery.Options = factoryOptions(value)
+	return nil
+}
+
+// TranslationConfig holds the static.client.translation keys. Values are raw
+// tokens, the client parses and validates them when the policy is built.
+type TranslationConfig struct {
+	Provider  *string            `yaml:"provider"`
+	OnMiss    *string            `yaml:"on_miss"`
+	StaticMap *map[string]string `yaml:"static_map"`
+	PortMap   *map[string]string `yaml:"port_map"`
+	Options   map[string]any     `yaml:"-"`
+}
+
+// UnmarshalYAML decodes the declared keys and collects Options: every key of
+// the block except provider, for a translator registered by name.
+func (translation *TranslationConfig) UnmarshalYAML(value *yaml.Node) error {
+	type plain TranslationConfig
+	if err := value.Decode((*plain)(translation)); err != nil {
+		return err
+	}
+	translation.Options = factoryOptions(value)
+	return nil
+}
+
+func factoryOptions(block *yaml.Node) map[string]any {
+	options := map[string]any{}
+	if err := block.Decode(&options); err != nil {
+		return nil
+	}
+	delete(options, "provider")
+	return options
 }
 
 type Read struct {

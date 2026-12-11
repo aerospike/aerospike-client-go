@@ -16,6 +16,7 @@ package aerospike
 
 import (
 	"io"
+	"net/netip"
 	"strconv"
 	"strings"
 
@@ -26,9 +27,22 @@ import (
 var aeroerr = newError(types.PARSE_ERROR, "Error parsing peers list.")
 
 func parsePeers(cluster *Cluster, node *Node) (*peerListParser, Error) {
-	cmd := cluster.clientPolicy.Load().peersString()
+	policy := cluster.clientPolicy.Load()
+	cmd := policy.peersString()
 
-	info, err := node.RequestInfo(&cluster.infoPolicy, cmd)
+	// The alternate list omits peers with no alternate address, so the
+	// standard list is fetched alongside to name them.
+	commands := []string{cmd}
+	standardCmd := ""
+	if policy.UseServicesAlternate {
+		standardCmd = "peers-clear-std"
+		if policy.TlsConfig != nil {
+			standardCmd = "peers-tls-std"
+		}
+		commands = append(commands, standardCmd)
+	}
+
+	info, err := node.RequestInfo(&cluster.infoPolicy, commands...)
 	if err != nil {
 		return nil, err
 	}
@@ -38,12 +52,47 @@ func parsePeers(cluster *Cluster, node *Node) (*peerListParser, Error) {
 		return nil, newError(types.PARSE_ERROR, "Info Command response was empty.")
 	}
 
-	p := peerListParser{buf: []byte(peersStr), ipMap: cluster.clientPolicy.Load().IpMap}
+	sourceList := SourceListStandard
+	if policy.UseServicesAlternate {
+		sourceList = SourceListAlternate
+	}
+
+	p := peerListParser{
+		buf:        []byte(peersStr),
+		cluster:    cluster,
+		sourceList: sourceList,
+	}
 	if err := p.Parse(); err != nil {
 		return nil, err
 	}
 
+	if standardCmd != "" {
+		p.addMissingAlternates(info[standardCmd])
+	}
+
 	return &p, nil
+}
+
+// addMissingAlternates names the peers present in the standard list but
+// absent from the parsed alternate list.
+func (p *peerListParser) addMissingAlternates(standardPeersStr string) {
+	standardParser := peerListParser{buf: []byte(standardPeersStr)}
+	if err := standardParser.Parse(); err != nil {
+		return
+	}
+
+	for _, standardPeer := range standardParser.peers {
+		found := false
+		for _, alternatePeer := range p.peers {
+			if alternatePeer.nodeName == standardPeer.nodeName {
+				found = true
+				break
+			}
+		}
+		if !found {
+			p.missingAlternates = append(p.missingAlternates, standardPeer.nodeName)
+		}
+	}
 }
 
 type peerListParser struct {
@@ -54,9 +103,23 @@ type peerListParser struct {
 	gen     *int64
 	peers   []*peer
 
-	// ipMap, when set, translates each discovered peer address into a
-	// client-reachable one (IpMap/NLB fork). See ClientPolicy.IpMap.
-	ipMap map[string]string
+	cluster    *Cluster
+	sourceList SourceList
+
+	// nodeName and tlsName identify the peer whose hosts are being parsed.
+	nodeName string
+	tlsName  string
+
+	// parsedHostCount counts the advertised hosts of the current peer before
+	// translation. missingAlternates names peers with no alternate address.
+	parsedHostCount   int
+	missingAlternates []string
+
+	// translationMiss is the first strict translation miss.
+	translationMiss Error
+
+	// translatedHosts collects the current peer's hosts that translation changed.
+	translatedHosts map[*Host]bool
 }
 
 func (p *peerListParser) generation() int64 {
@@ -152,65 +215,92 @@ func (p *peerListParser) readString() (string, Error) {
 }
 
 func (p *peerListParser) ParseHost(host string) (*Host, Error) {
-	ppos := -1
-	bpos := -1
-	for i := 0; i < len(host); i++ {
-		switch host[i] {
-		case ':':
-			ppos = i
-		case ']':
-			ppos = -1
-			bpos = i
-		}
-	}
+	addr, portText, hasPort := splitHost(host)
 
 	port := 0
 	if p.defPort != nil {
 		port = int(*p.defPort)
 	}
-	var err error
-	if ppos >= 0 {
-		portStr := host[ppos+1:]
-		port, err = strconv.Atoi(portStr)
-		if err != nil {
+	if hasPort {
+		var err error
+		if port, err = strconv.Atoi(portText); err != nil {
 			return nil, newErrorAndWrap(err, types.PARSE_ERROR, "Error Parsing the peers list")
 		}
 	}
 
-	var addr string
-	if bpos >= 0 {
-		addr = host[1:bpos]
-	} else {
-		if ppos >= 0 {
-			addr = host[:ppos]
-		} else {
-			addr = host
-		}
-	}
-
-	// IpMap/NLB fork: translate the advertised address (host, no port) into a
-	// client-reachable one. A map value may replace the host alone ("host") or both
-	// host and port ("host:port"). A nil map is safe to index. See ClientPolicy.IpMap.
-	if translated, ok := p.ipMap[addr]; ok && translated != "" {
-		if idx := strings.LastIndex(translated, ":"); idx >= 0 {
-			if translatedPort, perr := strconv.Atoi(translated[idx+1:]); perr == nil {
-				addr = translated[:idx]
-				port = translatedPort
-			} else {
-				// no parseable port suffix (e.g. bare IPv6) — treat whole value as host
-				addr = translated
+	changed := false
+	if p.cluster != nil && p.cluster.addressTranslator != nil {
+		translated, err := p.cluster.translate(p.nodeName, p.tlsName, addr, port)
+		if err != nil {
+			logger.Logger.Warn("%s", err)
+			if p.translationMiss == nil {
+				p.translationMiss = err
 			}
-		} else {
-			addr = translated
+			return nil, nil
 		}
-		// IpMap/NLB fork: logged at Debug (opt-in). Kept off the normal log path so a
-		// long-running client does not re-log every peer on every tend (~1s); raise the
-		// level to Debug to trace a failed `Add node` back to exactly what the cluster
-		// advertised before IpMap rewrote it.
-		logger.Logger.Debug("IpMap translated peer `%s` -> `%s:%d`", host, addr, port)
+		changed = translated.Name != addr || translated.Port != port
+		addr = translated.Name
+		port = translated.Port
 	}
 
-	return NewHost(addr, port), nil
+	parsed := NewHost(addr, port)
+	if changed {
+		if p.translatedHosts == nil {
+			p.translatedHosts = make(map[*Host]bool, 1)
+		}
+		p.translatedHosts[parsed] = true
+	}
+	return parsed, nil
+}
+
+// splitHost splits a peers-list host into its address, without brackets, and
+// its port text, if any.
+func splitHost[T string | []byte](host T) (address, port T, hasPort bool) {
+	portSeparator, bracketEnd := -1, -1
+	for i := 0; i < len(host); i++ {
+		switch host[i] {
+		case ':':
+			portSeparator = i
+		case ']':
+			portSeparator, bracketEnd = -1, i
+		}
+	}
+
+	address = host
+	if bracketEnd > 0 {
+		address = host[1:bracketEnd]
+	} else if portSeparator >= 0 {
+		address = host[:portSeparator]
+	}
+	if portSeparator >= 0 {
+		return address, host[portSeparator+1:], true
+	}
+	return address, port, false
+}
+
+// parseTranslationValue splits a translation map value into the host and port
+// to connect to. An IP literal value is a bare host and keeps the advertised
+// port. A trailing ":<number>" replaces the port. Any other value is a bare
+// host.
+func parseTranslationValue(value string, advertisedPort int) (translatedHost string, translatedPort int) {
+	firstColon := strings.IndexByte(value, ':')
+	if firstColon < 0 {
+		return value, advertisedPort
+	}
+
+	lastColon := strings.LastIndexByte(value, ':')
+	if firstColon != lastColon {
+		// Only a value with more than one colon can be an IPv6 literal.
+		if _, err := netip.ParseAddr(value); err == nil {
+			return value, advertisedPort
+		}
+	}
+
+	if port, err := strconv.Atoi(value[lastColon+1:]); err == nil {
+		return value[:lastColon], port
+	}
+
+	return value, advertisedPort
 }
 
 func (p *peerListParser) readHosts(tlsName string) ([]*Host, Error) {
@@ -218,6 +308,7 @@ func (p *peerListParser) readHosts(tlsName string) ([]*Host, Error) {
 		return nil, aeroerr
 	}
 
+	p.parsedHostCount = 0
 	hostList := []*Host{}
 	for {
 		hostStr, err := p.readString()
@@ -229,13 +320,18 @@ func (p *peerListParser) readHosts(tlsName string) ([]*Host, Error) {
 			break
 		}
 
+		p.parsedHostCount++
 		host, err := p.ParseHost(hostStr)
 		if err != nil {
 			return nil, aeroerr
 		}
 
-		host.TLSName = tlsName
-		hostList = append(hostList, host)
+		// A nil host is a strict translation miss; the address is dropped and
+		// retried on the next tend.
+		if host != nil {
+			host.TLSName = tlsName
+			hostList = append(hostList, host)
+		}
 
 		if !p.Expect(',') {
 			break
@@ -271,16 +367,32 @@ func (p *peerListParser) readPeer() (*peer, Error) {
 		return nil, aeroerr
 	}
 
+	p.nodeName = nodeName
+	p.tlsName = tlsName
+	p.translatedHosts = nil
+	hostsStart := p.pos
 	hostList, err := p.readHosts(tlsName)
 	if err != nil {
 		return nil, err
+	}
+	var advertised []byte
+	var defaultPort int
+	if p.cluster != nil && p.cluster.viewChangeObserver != nil {
+		advertised = p.buf[hostsStart:p.pos]
+		if p.defPort != nil {
+			defaultPort = int(*p.defPort)
+		}
+	}
+
+	if p.sourceList == SourceListAlternate && p.parsedHostCount == 0 {
+		p.missingAlternates = append(p.missingAlternates, nodeName)
 	}
 
 	if !p.Expect(']') {
 		return nil, aeroerr
 	}
 
-	nodeData := &peer{nodeName: nodeName, tlsName: tlsName, hosts: hostList}
+	nodeData := &peer{nodeName: nodeName, tlsName: tlsName, hosts: hostList, translated: p.translatedHosts, advertised: advertised, defaultPort: defaultPort}
 	return nodeData, nil
 }
 

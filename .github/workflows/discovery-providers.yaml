@@ -1,0 +1,47 @@
+name: Discovery providers
+
+# Runs TestAwsTagsEnv and TestDnsEnv, each in its aerospike-client-conformance
+# test environment (envs/aws-tags.sh, envs/dns.sh). Both start Enterprise
+# servers, so the jobs need FEATURES_CONF.
+
+on:
+  workflow_call:
+    inputs:
+      server-tag:
+        description: Aerospike Enterprise image tag
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  aws-tags:
+    name: aws-tags
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    with:
+      environment: aws-tags
+      conformance-ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
+      server-image: aerospike/aerospike-server-enterprise:${{ inputs.server-tag }}
+      command: |
+        set -euo pipefail
+        export GOTOOLCHAIN="go$(go mod edit -json | jq -r .Go)"
+        : "${EC2_ENDPOINT:?}"
+        AEROSPIKE_TEST_SKIP_SUITE_CLIENT=1 go test -count=1 -v -timeout 15m -run '^TestAwsTagsEnv$' .
+    secrets:
+      features-conf: ${{ secrets.FEATURES_CONF }}
+
+  dns:
+    name: dns
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    with:
+      environment: dns
+      conformance-ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
+      server-image: aerospike/aerospike-server-enterprise:${{ inputs.server-tag }}
+      command: |
+        set -euo pipefail
+        export GOTOOLCHAIN="go$(go mod edit -json | jq -r .Go)"
+        : "${DNS_SERVER:?}"
+        AEROSPIKE_TEST_SKIP_SUITE_CLIENT=1 go test -count=1 -v -timeout 15m -run '^TestDnsEnv$' .
+    secrets:
+      features-conf: ${{ secrets.FEATURES_CONF }}
