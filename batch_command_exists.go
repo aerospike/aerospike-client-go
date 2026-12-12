@@ -26,6 +26,9 @@ type batchCommandExists struct {
 
 	keys        []*Key
 	existsArray []bool
+
+	// server TIMEOUT per key, shared with split-retry clones; the last attempt for a key wins
+	serverTimeouts []Error
 }
 
 func newBatchCommandExists(
@@ -47,8 +50,9 @@ func newBatchCommandExists(
 			policy:           policy,
 			batch:            batch,
 		},
-		keys:        keys,
-		existsArray: existsArray,
+		keys:           keys,
+		existsArray:    existsArray,
+		serverTimeouts: make([]Error, len(keys)),
 	}
 	return res
 }
@@ -98,8 +102,8 @@ func (cmd *batchCommandExists) parseRecordResults(ifc command, receiveSize int) 
 		}
 
 		// The only valid server return codes are "ok" and "not found".
-		// If other return codes are received, then abort the batch.
-		if resultCode != 0 && resultCode != types.KEY_NOT_FOUND_ERROR {
+		// A server TIMEOUT is returned once the stream is drained; other return codes abort the batch.
+		if resultCode != 0 && resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.TIMEOUT {
 			if resultCode == types.FILTERED_OUT {
 				cmd.filteredOutCnt++
 			} else {
@@ -112,6 +116,12 @@ func (cmd *batchCommandExists) parseRecordResults(ifc command, receiveSize int) 
 		// If cmd is the end marker of the response, do not proceed further
 		if (int(info3) & _INFO3_LAST) == _INFO3_LAST {
 			return false, nil
+		}
+
+		if resultCode == types.TIMEOUT {
+			cmd.serverTimeouts[batchIndex] = cmd.capturedServerError(resultCode)
+		} else {
+			cmd.serverTimeouts[batchIndex] = nil
 		}
 
 		// Aggregate metrics
@@ -144,7 +154,7 @@ func (cmd *batchCommandExists) commandType() commandType {
 func (cmd *batchCommandExists) executeSingle(client *Client) Error {
 	var err Error
 	for _, offset := range cmd.batch.offsets {
-		cmd.existsArray[offset], err = client.Exists(&cmd.policy.BasePolicy, cmd.keys[offset])
+		cmd.existsArray[offset], err = client.exists(&cmd.policy.BasePolicy, cmd.keys[offset], true)
 		if err != nil {
 			// Key not found is NOT an error for batch requests
 			if err.resultCode() == types.KEY_NOT_FOUND_ERROR {
@@ -166,7 +176,15 @@ func (cmd *batchCommandExists) Execute() Error {
 	if len(cmd.batch.offsets) == 1 {
 		return cmd.executeSingle(cmd.client)
 	}
-	return cmd.execute(cmd)
+	if err := cmd.execute(cmd); err != nil {
+		return err
+	}
+	for _, offset := range cmd.batch.offsets {
+		if err := cmd.serverTimeouts[offset]; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (cmd *batchCommandExists) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {

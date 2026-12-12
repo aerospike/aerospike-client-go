@@ -97,7 +97,7 @@ func (cmd *batchCommandDelete) parseRecordResults(ifc command, receiveSize int) 
 		cmd.applyErrorDetail(cmd.records[batchIndex])
 
 		// The only valid server return codes are "ok" and "not found" and "filtered out".
-		// If other return codes are received, then abort the batch.
+		// A server TIMEOUT is recorded on the row; other return codes abort the batch.
 		if resultCode != 0 {
 			if resultCode != types.KEY_NOT_FOUND_ERROR {
 				if resultCode == types.FILTERED_OUT {
@@ -105,7 +105,7 @@ func (cmd *batchCommandDelete) parseRecordResults(ifc command, receiveSize int) 
 				}
 			}
 
-			if resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.FILTERED_OUT {
+			if resultCode != types.KEY_NOT_FOUND_ERROR && resultCode != types.FILTERED_OUT && resultCode != types.TIMEOUT {
 				return false, cmd.capturedServerError(resultCode)
 			}
 		}
@@ -129,7 +129,9 @@ func (cmd *batchCommandDelete) parseRecordResults(ifc command, receiveSize int) 
 			}
 		} else {
 			cmd.records[batchIndex].Err = chainErrors(newCustomNodeError(cmd.node, resultCode), cmd.records[batchIndex].Err)
-			cmd.records[batchIndex].setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.commandSentCounter))
+			// a server TIMEOUT may still have applied the write
+			inDoubt := cmd.batchInDoubt(cmd.attr.hasWrite, cmd.commandSentCounter) || (cmd.attr.hasWrite && resultCode == types.TIMEOUT)
+			cmd.records[batchIndex].setError(cmd.node, resultCode, inDoubt)
 		}
 	}
 	return true, nil
@@ -197,7 +199,7 @@ func (cmd *batchCommandDelete) executeSingle(client *Client) Error {
 
 	for _, offset := range cmd.batch.offsets {
 		key := cmd.keys[offset]
-		res, err := client.Operate(policy, key, DeleteOp())
+		res, err := client.operate(policy, key, true, DeleteOp())
 		cmd.records[offset].setRecord(res)
 		if err != nil {
 			cmd.records[offset].setRawError(err)

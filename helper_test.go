@@ -118,6 +118,11 @@ func (cmd *writeCommand) Buffer() []byte {
 	return cmd.dataBuffer[:cmd.dataOffset]
 }
 
+// RetrySequence returns the replica sequence the command's partition ended on.
+func (cmd *writeCommand) RetrySequence() int {
+	return cmd.partition.sequence
+}
+
 func NewDeleteCommand(cluster *Cluster, policy *WritePolicy, key *Key) (*deleteCommand, Error) {
 	return newDeleteCommand(cluster, policy, key)
 }
