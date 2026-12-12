@@ -6,7 +6,7 @@
 
 An Aerospike library for Go.
 
-This library is compatible with Go 1.23+ and supports the following operating systems: Linux, Mac OS X (Windows builds are possible, but untested).
+This library is compatible with Go 1.27.4+ and supports the following operating systems: Linux, Mac OS X (Windows builds are possible, but untested).
 
 Up-to-date documentation is available in the [![Godoc](https://godoc.org/github.com/aerospike/aerospike-client-go/v8?status.svg)](https://pkg.go.dev/github.com/aerospike/aerospike-client-go/v8).
 
@@ -88,7 +88,7 @@ Details about the API are available in the [`docs`](docs) directory.
 <a name="Prerequisites"></a>
 ## Prerequisites
 
-[Go](http://golang.org) version v1.23+ is required.
+[Go](http://golang.org) version v1.27.4+ is required.
 
 To install the latest stable version of Go, visit
 [http://golang.org/dl/](http://golang.org/dl/)
@@ -105,7 +105,7 @@ Supported operating systems:
 <a name="Installation"></a>
 ## Installation
 
-1. Install Go 1.23+ as [documented](https://go.dev/doc/install).
+1. Install Go 1.27.4+ as [documented](https://go.dev/doc/install).
 2. From a Go module, get the client: ```go get github.com/aerospike/aerospike-client-go/v8```
   - To update the client library: ```go get -u github.com/aerospike/aerospike-client-go/v8```
 

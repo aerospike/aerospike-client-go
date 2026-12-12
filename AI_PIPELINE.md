@@ -4,7 +4,7 @@
 
 The official Aerospike client library for Go. Single Go module
 (`github.com/aerospike/aerospike-client-go/v8`) whose public API lives in the repo
-root package `aerospike`. Requires Go 1.23+. Integration tests require a running
+root package `aerospike`. Requires Go 1.27.4+. Integration tests require a running
 Aerospike server.
 
 ## Build
@@ -111,7 +111,7 @@ convention.
 
 ## Conventions
 
-- **Go 1.23+** (`go.mod` declares `go 1.23.0`; a few files gate features behind a
+- **Go 1.27.4+** (`go.mod` declares `go 1.27.4`; a few files gate features behind a
   `go1.24` build tag).
 - **Module path is versioned**: `github.com/aerospike/aerospike-client-go/v8`.
   Imports of the client use this `/v8` path.
