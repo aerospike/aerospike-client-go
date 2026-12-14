@@ -1,3 +1,5 @@
+//go:build (linux || darwin || dragonfly || freebsd || netbsd || openbsd || solaris || windows) && !app_engine
+
 // Copyright 2014-2026 Aerospike, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
