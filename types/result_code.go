@@ -23,6 +23,21 @@ type ResultCode int
 const (
 	// Multi-record transaction failed
 	// Multi-record transaction commit called, but the transaction was already aborted.
+	// SEED_DISCOVERY_FAILED means the seed candidate provider failed during
+	// client initialization and no usable seed host was left.
+	SEED_DISCOVERY_FAILED ResultCode = -27
+
+	// ALTERNATE_ADDRESS_MISSING means UseServicesAlternate is set and a node
+	// advertises no alternate access address.
+	ALTERNATE_ADDRESS_MISSING ResultCode = -28
+
+	// TRANSLATION_COLLISION means a node was left with no address of its own.
+	TRANSLATION_COLLISION ResultCode = -26
+
+	// TRANSLATION_MISS means the address translator had no mapping for a
+	// server-advertised address and strict miss handling is configured.
+	TRANSLATION_MISS ResultCode = -25
+
 	TXN_ALREADY_ABORTED ResultCode = -24
 
 	// Multi-record transaction abort called, but the transaction was already committed.
@@ -160,7 +175,8 @@ const (
 	// or maximum number of unique bin names are exceeded.
 	BIN_NAME_TOO_LONG ResultCode = 21
 
-	// FAIL_FORBIDDEN defines operation not allowed at this time.
+	// FAIL_FORBIDDEN defines operation not allowed at this time. A Top-K query
+	// gets it when a node is at its order-by job or memory limit.
 	FAIL_FORBIDDEN ResultCode = 22
 
 	// FAIL_ELEMENT_NOT_FOUND defines element Not Found in CDT.
@@ -329,7 +345,8 @@ const (
 	// QUERY_QUEUEFULL defines secondary index queue full.
 	QUERY_QUEUEFULL ResultCode = 211
 
-	// QUERY_TIMEOUT defines secondary index query timed out on server.
+	// QUERY_TIMEOUT defines query stopped by the server's run-time limit or
+	// its total timeout. It is not retried.
 	QUERY_TIMEOUT ResultCode = 212
 
 	// QUERY_GENERIC defines generic query error.
@@ -351,6 +368,18 @@ const (
 // ResultCodeToString returns a human readable errors message based on the result code.
 func ResultCodeToString(resultCode ResultCode) string {
 	switch ResultCode(resultCode) {
+
+	case ALTERNATE_ADDRESS_MISSING:
+		return "Node has no alternate access address"
+
+	case SEED_DISCOVERY_FAILED:
+		return "Seed discovery failed and no usable seed host was left"
+
+	case TRANSLATION_COLLISION:
+		return "Address translation collision"
+
+	case TRANSLATION_MISS:
+		return "Address translation miss"
 
 	case TXN_ALREADY_ABORTED:
 		return "Multi-record transaction commit called, but the transaction was already aborted"
@@ -676,6 +705,14 @@ func ResultCodeToString(resultCode ResultCode) string {
 
 func (rc ResultCode) String() string {
 	switch rc {
+	case ALTERNATE_ADDRESS_MISSING:
+		return "ALTERNATE_ADDRESS_MISSING"
+	case SEED_DISCOVERY_FAILED:
+		return "SEED_DISCOVERY_FAILED"
+	case TRANSLATION_COLLISION:
+		return "TRANSLATION_COLLISION"
+	case TRANSLATION_MISS:
+		return "TRANSLATION_MISS"
 	case TXN_ALREADY_ABORTED:
 		return "TXN_ALREADY_ABORTED"
 	case TXN_ALREADY_COMMITTED:
