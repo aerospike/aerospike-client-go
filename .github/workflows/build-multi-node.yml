@@ -104,6 +104,30 @@ jobs:
           oidc-provider: ${{ vars.OIDC_PROVIDER }}
           oidc-audience: ${{ vars.OIDC_AUDIENCE }}
 
+      - name: Check cluster size from one node
+        env:
+          AEROSPIKE_TEST_EXPECT_NODES: ${{ github.event_name == 'workflow_dispatch' && inputs.nodes || env.NODES }}
+        run: |
+          asinfo() {
+            docker run --rm --network aerospike-net \
+              aerospike.jfrog.io/database-docker-virtual/aerospike-tools:12.1.1_2 \
+              asinfo -h aerospike-1 -p 3000 "$@"
+          }
+          key=""
+          for _ in $(seq 30); do
+            key=$(asinfo -v "cluster-stable:size=${AEROSPIKE_TEST_EXPECT_NODES};ignore-migrations=false" | tr -d '\r\n')
+            if [[ -n "$key" && "$key" != ERROR* ]]; then
+              break
+            fi
+            sleep 1
+          done
+          if [[ -z "$key" || "$key" == ERROR* ]]; then
+            echo "Error: aerospike-1 not stable at size $AEROSPIKE_TEST_EXPECT_NODES: $key" >&2
+            docker logs --tail 30 aerospike-1 >&2
+            exit 1
+          fi
+          echo "aerospike-1 cluster-stable size=$AEROSPIKE_TEST_EXPECT_NODES key=$key services=$(asinfo -v services)"
+
       - name: "Setup Go ${{ needs.make-matrix.outputs.go-version }}"
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -127,8 +151,12 @@ jobs:
         run: |
           echo "Go version: ${{ needs.make-matrix.outputs.go-version }}"
       - name: Run the tests
-        env: {GOPROXY: off, GOSUMDB: off, GOFLAGS: -mod=vendor}
-        run: go run -mod=vendor github.com/onsi/ginkgo/v2/ginkgo -output-dir=./ -coverprofile=covprofile_native.out -covermode=atomic -coverpkg=./... -race -keep-going -succinct -randomize-suites -skip="HyperLogLog" -- -hosts=127.0.0.1:3100,127.0.0.1:3101,127.0.0.1:3102 -use-services-alternate=true
+        env:
+          GOPROXY: off
+          GOSUMDB: off
+          GOFLAGS: -mod=vendor
+          AEROSPIKE_TEST_EXPECT_NODES: ${{ github.event_name == 'workflow_dispatch' && inputs.nodes || env.NODES }}
+        run: go run -mod=vendor github.com/onsi/ginkgo/v2/ginkgo -output-dir=./ -coverprofile=covprofile_native.out -covermode=atomic -coverpkg=./... -race -keep-going -succinct -randomize-suites -skip="HyperLogLog" -- -hosts=127.0.0.1:3100
       - name: Combine Cover Profiles
         env: {GOPROXY: off, GOSUMDB: off, GOFLAGS: -mod=vendor}
         run: go run -mod=vendor github.com/wadey/gocovmerge covprofile_*.out > cover_all.out

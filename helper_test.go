@@ -15,10 +15,16 @@
 package aerospike
 
 import (
+	"fmt"
 	"io"
+	"strings"
+	"sync"
 	"time"
 
+	gg "github.com/onsi/ginkgo/v2"
+
 	dynconfig "github.com/aerospike/aerospike-client-go/v8/config"
+	"github.com/aerospike/aerospike-client-go/v8/logger"
 	"github.com/aerospike/aerospike-client-go/v8/types"
 )
 
@@ -73,6 +79,42 @@ func ConfiguredAsStrongConsistency(client *Client, namespace string) bool {
 	}
 
 	return p.SCMode
+}
+
+// PartitionMasters returns the master node of each partition of namespace in
+// the client's partition map, nil where the partition has no master.
+func PartitionMasters(client *Client, namespace string) []*Node {
+	masters := make([]*Node, _PARTITIONS)
+	p := client.cluster.getPartitions()[namespace]
+	if p != nil && len(p.Replicas) > 0 {
+		copy(masters, p.Replicas[0])
+	}
+	return masters
+}
+
+// Whether nodeName is in any replica list of namespace.
+func PartitionContains(client *Client, namespace, nodeName string) bool {
+	p := client.cluster.getPartitions()[namespace]
+	if p == nil {
+		return false
+	}
+	for _, replicas := range p.Replicas {
+		for _, node := range replicas {
+			if node != nil && node.GetName() == nodeName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Cumulative command errors and retries, including hosts tend has dropped.
+func ClusterCommandCounts(client *Client) (errors, retries int) {
+	for _, stats := range client.cluster.statsCopy() {
+		errors += stats.TransactionErrorCount.Get()
+		retries += stats.TransactionRetryCount.Get()
+	}
+	return
 }
 
 // SetVectorSupportForTest overrides whether the client treats every node as supporting vectors.
@@ -153,6 +195,11 @@ func (node *Node) GetErrorCount() int {
 
 func (node *Node) GetMaxErrorCount() int {
 	return node.maxErrorCount.Get()
+}
+
+// TendFailures returns how many tends in a row failed to refresh the node.
+func (node *Node) TendFailures() int {
+	return node.failures.Get()
 }
 
 func (node *Node) ResetErrorRate() {
@@ -331,4 +378,97 @@ func replayReplies(cmd command, base *baseMultiCommand, tracker *partitionTracke
 		PartsUnavailable: nodeParts.partsUnavailable,
 		PartitionRetry:   tracker.partitions[partitionID].Retry,
 	}
+}
+
+type logPrinter = interface {
+	Printf(format string, v ...any)
+}
+
+// suiteLogSink is the client logger for the whole test run. It is installed
+// before any client starts and never replaced, so tests capture log lines
+// without writing the shared logger while clients read it.
+type suiteLogSink struct {
+	mu        sync.Mutex
+	output    logPrinter
+	recorders map[logPrinter]struct{}
+}
+
+var suiteLogs = &suiteLogSink{recorders: map[logPrinter]struct{}{}}
+
+func init() {
+	logger.Logger.SetLogger(suiteLogs)
+	logger.Logger.SetLevel(logger.WARNING)
+}
+
+func (sink *suiteLogSink) Printf(format string, v ...any) {
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for recorder := range sink.recorders {
+		recorder.Printf(format, v...)
+	}
+	if sink.output != nil {
+		sink.output.Printf(format, v...)
+	}
+}
+
+// SetSuiteLogOutput prints every client log line to output.
+func SetSuiteLogOutput(output logPrinter) {
+	suiteLogs.mu.Lock()
+	defer suiteLogs.mu.Unlock()
+	suiteLogs.output = output
+}
+
+// CaptureClientLogs sends every client log line to recorder until stop is called.
+func CaptureClientLogs(recorder logPrinter) (stop func()) {
+	suiteLogs.mu.Lock()
+	defer suiteLogs.mu.Unlock()
+	suiteLogs.recorders[recorder] = struct{}{}
+	return func() {
+		suiteLogs.mu.Lock()
+		defer suiteLogs.mu.Unlock()
+		delete(suiteLogs.recorders, recorder)
+	}
+}
+
+type warnLogCapture struct {
+	mu   sync.Mutex
+	msgs []string
+}
+
+func (capture *warnLogCapture) Printf(format string, v ...any) {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	capture.msgs = append(capture.msgs, fmt.Sprintf(format, v...))
+}
+
+func (capture *warnLogCapture) snapshot() []string {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	return append([]string(nil), capture.msgs...)
+}
+
+// linesNaming returns the captured lines that contain name, so lines logged by other clients still tending in the process are ignored.
+func (capture *warnLogCapture) linesNaming(name string) []string {
+	capture.mu.Lock()
+	defer capture.mu.Unlock()
+	var lines []string
+	for _, msg := range capture.msgs {
+		if strings.Contains(msg, name) {
+			lines = append(lines, msg)
+		}
+	}
+	return lines
+}
+
+// startLogCapture records client log lines until stop is called.
+func startLogCapture() (capture *warnLogCapture, stop func()) {
+	capture = &warnLogCapture{}
+	return capture, CaptureClientLogs(capture)
+}
+
+// captureWarnLogs records client log lines until the current spec ends.
+func captureWarnLogs() *warnLogCapture {
+	capture, stop := startLogCapture()
+	gg.DeferCleanup(stop)
+	return capture
 }

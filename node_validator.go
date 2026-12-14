@@ -16,13 +16,21 @@ package aerospike
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"strconv"
+	"time"
 
 	"github.com/aerospike/aerospike-client-go/v8/internal/version"
 	"github.com/aerospike/aerospike-client-go/v8/logger"
 	"github.com/aerospike/aerospike-client-go/v8/types"
+)
+
+// Bounds of the delay between connect starts to the addresses of one peer.
+const (
+	staggerDelay    = 250 * time.Millisecond
+	minStaggerDelay = 100 * time.Millisecond
 )
 
 type nodesToAddT map[string]*Node
@@ -37,14 +45,23 @@ func (nta nodesToAddT) addNodeIfNotExists(ndv *nodeValidator, cluster *Cluster) 
 	return exists
 }
 
+// lookupHost resolves a hostname to IP addresses.
+var lookupHost = net.LookupHost
+
 // Validates a Database server node
 type nodeValidator struct {
 	name        string
 	aliases     []*Host
 	primaryHost *Host
+	// connectHost is the IP address the validating connection reached.
+	connectHost      *Host
+	failoverHostname string
 
 	seedOnlyCluster    bool
 	detectLoadBalancer bool
+	// requireSeedTranslation rejects a seed none of whose own addresses translate
+	// under strict, loopback seeds included.
+	requireSeedTranslation bool
 
 	sessionInfo *sessionInfo
 
@@ -56,6 +73,7 @@ func (ndv *nodeValidator) seedNodes(cluster *Cluster, host *Host, nodesToAdd nod
 	if err := ndv.setAliases(host); err != nil {
 		return err
 	}
+	ndv.requireSeedTranslation = !ndv.seedOnlyCluster && cluster.translationOnMiss == TranslationMissStrict
 
 	found := false
 	var resultErr Error
@@ -96,6 +114,10 @@ func (ndv *nodeValidator) validateNode(cluster *Cluster, host *Host) Error {
 		return err
 	}
 
+	if len(ndv.aliases) > 1 {
+		return ndv.validateAny(cluster, host)
+	}
+
 	var resultErr Error
 	for _, alias := range ndv.aliases {
 		if err := ndv.validateAlias(cluster, alias); err != nil {
@@ -107,6 +129,137 @@ func (ndv *nodeValidator) validateNode(cluster *Cluster, host *Host) Error {
 	}
 
 	return resultErr
+}
+
+// validateAny validates the first alias to connect, starting connects in order
+// with a stagger delay, until the tend interval ends.
+func (ndv *nodeValidator) validateAny(cluster *Cluster, host *Host) Error {
+	policy := cluster.clientPolicy.Load()
+	deadline := time.Now().Add(policy.TendInterval)
+	attempt := staggeredConnect{
+		unanswered: cluster.lastValidAddressFirst(ndv.aliases, host),
+		delay:      peerStaggerDelay(policy, len(ndv.aliases)),
+		deadline:   deadline,
+	}
+
+	var validationErr Error
+	for alias, socket := attempt.next(); alias != nil; alias, socket = attempt.next() {
+		if err := ndv.validateOnSocket(cluster, alias, socket); err != nil {
+			logger.Logger.Debug("Aliases %s failed: %s", alias, err)
+			if validationErr == nil {
+				validationErr = err
+			}
+			continue
+		}
+		return nil
+	}
+
+	// The first validation failure is the cause when an address connected.
+	if validationErr != nil {
+		return validationErr
+	}
+	if len(attempt.unanswered) > 0 || !time.Now().Before(deadline) {
+		return chainErrors(newError(types.TIMEOUT, fmt.Sprintf("No connection to %s completed for %d addresses within %s", host, len(ndv.aliases), policy.TendInterval)), attempt.failures)
+	}
+	return attempt.failures
+}
+
+// peerStaggerDelay spaces the connect starts of a peer's addresses.
+func peerStaggerDelay(policy *ClientPolicy, addressCount int) time.Duration {
+	budget := policy.TendInterval
+	if policy.Timeout > 0 {
+		budget = min(policy.Timeout/2, policy.TendInterval)
+	}
+	return min(staggerDelay, max(minStaggerDelay, budget/time.Duration(addressCount)))
+}
+
+// staggeredConnect connects to a host's addresses in order, starting the next
+// after delay, or at once when one fails, until deadline.
+type staggeredConnect struct {
+	unanswered []*Host
+	delay      time.Duration
+	deadline   time.Time
+	failures   Error
+}
+
+// next returns the first address to connect with its open socket, and drops
+// it and the failed ones from unanswered. It returns nil when every connect
+// failed or the deadline passed.
+func (attempt *staggeredConnect) next() (*Host, net.Conn) {
+	ctx, cancel := context.WithDeadline(context.Background(), attempt.deadline)
+	defer cancel()
+
+	type result struct {
+		index  int
+		socket net.Conn
+		err    error
+	}
+	results := make(chan result)
+	var dialer net.Dialer
+	aliases := attempt.unanswered
+	finished := make([]bool, len(aliases))
+	started, pending := 0, 0
+
+	defer func() {
+		timedOut := ctx.Err() != nil
+		unanswered := make([]*Host, 0, len(aliases))
+		for index, alias := range aliases {
+			if finished[index] {
+				continue
+			}
+			if timedOut && index < started {
+				logger.Logger.Debug("Aliases %s failed: connect timed out", alias)
+			}
+			unanswered = append(unanswered, alias)
+		}
+		attempt.unanswered = unanswered
+	}()
+
+	startNext := time.NewTimer(0)
+	defer startNext.Stop()
+
+	for {
+		var start <-chan time.Time
+		if started < len(aliases) {
+			start = startNext.C
+		} else if pending == 0 {
+			return nil, nil
+		}
+
+		select {
+		case <-start:
+			index := started
+			started++
+			pending++
+			address := net.JoinHostPort(aliases[index].Name, strconv.Itoa(aliases[index].Port))
+			go func() {
+				socket, err := dialer.DialContext(ctx, "tcp", address)
+				select {
+				case results <- result{index: index, socket: socket, err: err}:
+				case <-ctx.Done():
+					if socket != nil {
+						socket.Close()
+					}
+				}
+			}()
+			startNext.Reset(attempt.delay)
+		case r := <-results:
+			pending--
+			if r.err == nil {
+				finished[r.index] = true
+				return aliases[r.index], r.socket
+			}
+			if ctx.Err() != nil {
+				return nil, nil
+			}
+			finished[r.index] = true
+			logger.Logger.Debug("Aliases %s failed: %s", aliases[r.index], r.err)
+			attempt.failures = chainErrors(errToAerospikeErr(nil, r.err), attempt.failures)
+			startNext.Reset(0)
+		case <-ctx.Done():
+			return nil, nil
+		}
+	}
 }
 
 func (ndv *nodeValidator) setAliases(host *Host) Error {
@@ -123,7 +276,8 @@ func (ndv *nodeValidator) setAliases(host *Host) Error {
 		aliases[0].TLSName = host.TLSName
 		ndv.aliases = aliases
 	} else {
-		addresses, err := net.LookupHost(host.Name)
+		ndv.failoverHostname = host.Name
+		addresses, err := lookupHost(host.Name)
 		if err != nil {
 			logger.Logger.Error("Host lookup failed with error: %s", err.Error())
 			return errToAerospikeErr(nil, err)
@@ -147,17 +301,58 @@ func (ndv *nodeValidator) setAliases(host *Host) Error {
 func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 	clientPolicy := *cluster.clientPolicy.Load()
 	clientPolicy.Timeout /= 2
+	conn, err := NewConnection(&clientPolicy, alias)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return ndv.validateNodeOn(cluster, &clientPolicy, conn, alias)
+}
 
+// validateOnSocket validates alias over socket, already connected to it.
+func (ndv *nodeValidator) validateOnSocket(cluster *Cluster, alias *Host, socket net.Conn) Error {
+	clientPolicy := *cluster.clientPolicy.Load()
+	clientPolicy.Timeout /= 2
+	conn, err := newConnectionFromSocket(&clientPolicy, alias, socket)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	return ndv.validateNodeOn(cluster, &clientPolicy, conn, alias)
+}
+
+// validateMoveAddress validates alias as the new address of a moved node,
+// failing unless the dial, login and info requests all finish within timeout.
+func (ndv *nodeValidator) validateMoveAddress(cluster *Cluster, alias *Host, timeout time.Duration) Error {
+	clientPolicy := *cluster.clientPolicy.Load()
+	clientPolicy.Timeout = timeout
+	deadline := time.Now().Add(timeout)
 	conn, err := NewConnection(&clientPolicy, alias)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
 
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return newError(types.TIMEOUT, fmt.Sprintf("Validation of %s did not complete within %s", alias, timeout))
+	}
+	clientPolicy.LoginTimeout = remaining
+	if err := conn.SetTimeout(deadline, 0); err != nil {
+		return err
+	}
+	return ndv.validateNodeOn(cluster, &clientPolicy, conn, alias)
+}
+
+// validateNodeOn validates the node answering on conn and records it as the node
+// to add, pinned to the address conn reached.
+func (ndv *nodeValidator) validateNodeOn(cluster *Cluster, clientPolicy *ClientPolicy, conn *Connection, alias *Host) Error {
+	dialed := conn.remoteHost(alias)
+
 	if clientPolicy.RequiresAuthentication() {
 		// need to authenticate
 		acmd := newLoginCommand(conn.dataBuffer)
-		err = acmd.login(&clientPolicy, conn, cluster.Password())
+		err := acmd.login(clientPolicy, conn, cluster.Password())
 		if err != nil {
 			return err
 		}
@@ -183,7 +378,7 @@ func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 	}
 
 	addressCommand := clientPolicy.serviceString()
-	if ndv.detectLoadBalancer && !ndv.seedOnlyCluster {
+	if (ndv.detectLoadBalancer && !ndv.seedOnlyCluster) || clientPolicy.UseServicesAlternate || ndv.requireSeedTranslation {
 		infoKeys = append(infoKeys, addressCommand)
 	}
 
@@ -234,15 +429,32 @@ func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 		return featError
 	}
 
+	if clientPolicy.UseServicesAlternate && infoMap[addressCommand] == "" {
+		return newAlternateAddressMissing(nodeName, alias)
+	}
+
 	// check if the host is a load-balancer
 	if peersStr, exists := infoMap[addressCommand]; exists {
 		var hostAddress []*Host
-		// IpMap/NLB fork: translate the seed's own advertised service address too
-		// (Java parity), so a load-balancer seed is replaced with a reachable per-node
-		// address rather than an internal one.
-		peerParser := peerListParser{buf: []byte("[" + peersStr + "]"), ipMap: clientPolicy.IpMap}
+		// The seed's own advertised service address is translated too, so a
+		// load-balancer seed is replaced with a reachable per-node address.
+		sourceList := SourceListStandard
+		if clientPolicy.UseServicesAlternate {
+			sourceList = SourceListAlternate
+		}
+		peerParser := peerListParser{
+			buf:        []byte("[" + peersStr + "]"),
+			cluster:    cluster,
+			sourceList: sourceList,
+			nodeName:   nodeName,
+			tlsName:    alias.TLSName,
+		}
 		if hostAddress, err = peerParser.readHosts(alias.TLSName); err != nil {
 			logger.Logger.Error("Failed to parse `%s` results... err: %s", alias.String(), err.Error())
+		}
+
+		if ndv.requireSeedTranslation && len(hostAddress) == 0 && peerParser.translationMiss != nil {
+			return peerParser.translationMiss
 		}
 
 		if len(hostAddress) > 0 {
@@ -266,7 +478,7 @@ func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 				logger.Logger.Info("Host `%s` seems to be a load balancer. It is going to be replace by `%v`", alias.String(), hostAddress[0])
 				// try to connect to the aliases, and coose the first one that connects
 				for _, h := range hostAddress {
-					hconn, err := NewConnection(&clientPolicy, h)
+					hconn, err := NewConnection(clientPolicy, h)
 					if err != nil {
 						continue
 					}
@@ -275,7 +487,7 @@ func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 					if clientPolicy.RequiresAuthentication() {
 						// need to authenticate
 						acmd := newLoginCommand(hconn.dataBuffer)
-						err = acmd.login(&clientPolicy, hconn, cluster.Password())
+						err = acmd.login(clientPolicy, hconn, cluster.Password())
 						if err != nil {
 							continue
 						}
@@ -284,7 +496,10 @@ func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 					}
 
 					alias = h
+					dialed = hconn.remoteHost(h)
 					ndv.aliases = hostAddress
+					// The seed hostname names the load balancer, not this node.
+					ndv.failoverHostname = ""
 					aliasFound = true
 
 					// found one, no need to try the rest
@@ -302,9 +517,19 @@ func (ndv *nodeValidator) validateAlias(cluster *Cluster, alias *Host) Error {
 	}
 
 	ndv.name = nodeName
+	ndv.connectHost = dialed
 	ndv.primaryHost = alias
 
 	return nil
+}
+
+// validatedSocket returns the address the validating connection reached, or
+// primaryHost when it is not known.
+func (ndv *nodeValidator) validatedSocket() *Host {
+	if ndv.connectHost != nil {
+		return ndv.connectHost
+	}
+	return ndv.primaryHost
 }
 
 func (ndv *nodeValidator) setFeatures(alias *Host) Error {
@@ -334,4 +559,14 @@ func (ndv *nodeValidator) setFeatures(alias *Host) Error {
 	}
 
 	return nil
+}
+
+// newAlternateAddressMissing reports a node with no alternate access address
+// while UseServicesAlternate is set.
+func newAlternateAddressMissing(nodeName string, host *Host) Error {
+	node := nodeName
+	if host != nil {
+		node += " (" + host.String() + ")"
+	}
+	return newError(types.ALTERNATE_ADDRESS_MISSING, "Node "+node+" has no alternate-access-address and UseServicesAlternate is true. Configure alternate-access-address on the server or set UseServicesAlternate to false")
 }
