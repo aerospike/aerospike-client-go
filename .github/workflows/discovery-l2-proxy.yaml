@@ -105,7 +105,7 @@ jobs:
           - label: other profiles
             profile: reachable,pass-through-names,pass-through-ports,port-map-range,port-range,low-mtu,idle-reset,unresolved-access
             rows: ""
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -127,7 +127,7 @@ jobs:
             rows: ${{ needs.default-rows.outputs.rows }}
           - profile: cn-only
             rows: ""
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -155,7 +155,7 @@ jobs:
           - profile: unresolved-access
             unresolved-hostname: false
             verbatim-access-address: true
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l2-proxy.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
