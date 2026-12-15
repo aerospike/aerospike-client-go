@@ -18,7 +18,7 @@ permissions:
 jobs:
   aws-tags:
     name: aws-tags
-    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       environment: aws-tags
       conformance-ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
@@ -33,7 +33,7 @@ jobs:
 
   dns:
     name: dns
-    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       environment: dns
       conformance-ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
