@@ -578,10 +578,15 @@ func (acmd *AdminCommand) parseInfo() []int {
 	return list
 }
 
+// noPasswordHash is bcrypt("nopassword") with the static salt; server 8.1+ treats it as a PKI user with no password.
+const noPasswordHash = "$2a$10$7EqJtq98hPqEX7fNZaFWoOePA2sZy..tlOF99W2N0g5KZ3dLaw8WO"
+
+var bcryptHash = bcrypt.Hash
+
 func hashPassword(password string) ([]byte, Error) {
 	// Hashing the password with the cost of 10, with a static salt
 	const salt = "$2a$10$7EqJtq98hPqEX7fNZaFWoO"
-	hashedPassword, err := bcrypt.Hash(password, salt)
+	hashedPassword, err := bcryptHash(password, salt)
 	if err != nil {
 		return nil, newCommonError(err)
 	}

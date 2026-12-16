@@ -21,6 +21,9 @@ import (
 	"os"
 	"strings"
 
+	as "github.com/aerospike/aerospike-client-go/v8"
+	ast "github.com/aerospike/aerospike-client-go/v8/types"
+
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -39,6 +42,38 @@ var _ = Describe("FIPS Compliance", func() {
 
 		It("should be enabled when GODEBUG is set correctly", func() {
 			Expect(fips140.Enabled()).To(BeTrue(), "FIPS mode is not enabled (set GODEBUG=fips140=on or only)")
+		})
+
+		It("should refuse INTERNAL auth at client creation", func() {
+			policy := as.NewClientPolicy()
+			policy.User = "admin"
+			policy.Password = "admin"
+			policy.TlsConfig = clientPolicy.TlsConfig
+
+			c, err := as.NewClientWithPolicyAndHost(policy, dbHosts...)
+			Expect(c).To(BeNil())
+			Expect(err).To(HaveOccurred())
+			Expect(err.Matches(ast.SECURITY_SCHEME_NOT_SUPPORTED)).To(BeTrue())
+			Expect(err.Error()).To(ContainSubstring("FIPS 140-3"))
+			Expect(err.Error()).To(ContainSubstring("INTERNAL"))
+		})
+
+		It("should log in with PKI", func() {
+			if clientPolicy.AuthMode != as.AuthModePKI {
+				Skip("PKI login needs a TLS and security enabled server: run with -A pki and the TLS flags, as CI does")
+			}
+
+			c, err := as.NewClientWithPolicyAndHost(clientPolicy, dbHosts...)
+			Expect(err).ToNot(HaveOccurred())
+			defer c.Close()
+			Expect(c.IsConnected()).To(BeTrue())
+
+			key, err := as.NewKey(*namespace, "fips", "pki-login")
+			Expect(err).ToNot(HaveOccurred())
+			Expect(c.Put(nil, key, as.BinMap{"auth": "pki"})).To(Succeed())
+			rec, err := c.Get(nil, key)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(rec.Bins["auth"]).To(Equal("pki"))
 		})
 	})
 })

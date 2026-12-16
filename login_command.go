@@ -64,7 +64,7 @@ func (lcmd *loginCommand) sessionInfo() *sessionInfo {
 // Login tries to authenticate to the aerospike server. Depending on the server configuration and ClientPolicy,
 // the session information will be returned.
 func (lcmd *loginCommand) Login(policy *ClientPolicy, conn *Connection) Error {
-	hashedPass, err := hashPassword(policy.Password)
+	hashedPass, err := loginCredential(policy)
 	if err != nil {
 		return err
 	}
@@ -77,11 +77,20 @@ func (lcmd *loginCommand) Login(policy *ClientPolicy, conn *Connection) Error {
 func (lcmd *loginCommand) login(policy *ClientPolicy, conn *Connection, hashedPass []byte) Error {
 	switch policy.AuthMode {
 	case AuthModeExternal:
+		if fipsMode {
+			lcmd.writeHeader(_LOGIN, 2)
+			lcmd.writeFieldStr(_USER, policy.User)
+			lcmd.writeFieldStr(_CLEAR_PASSWORD, policy.Password)
+			break
+		}
 		lcmd.writeHeader(_LOGIN, 3)
 		lcmd.writeFieldStr(_USER, policy.User)
 		lcmd.writeFieldBytes(_CREDENTIAL, hashedPass)
 		lcmd.writeFieldStr(_CLEAR_PASSWORD, policy.Password)
 	case AuthModeInternal:
+		if fipsMode {
+			return errFIPSInternalAuth()
+		}
 		lcmd.writeHeader(_LOGIN, 2)
 		lcmd.writeFieldStr(_USER, policy.User)
 		lcmd.writeFieldBytes(_CREDENTIAL, hashedPass)

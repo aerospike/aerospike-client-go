@@ -1966,6 +1966,10 @@ func (clnt *Client) Truncate(policy *InfoPolicy, namespace, set string, beforeLa
 func (clnt *Client) CreateUser(policy *AdminPolicy, user string, password string, roles []string) Error {
 	policy = clnt.getUsableAdminPolicy(policy)
 
+	if fipsMode {
+		return errFIPSPasswordHash()
+	}
+
 	hash, err := hashPassword(password)
 	if err != nil {
 		return err
@@ -1987,13 +1991,8 @@ func (clnt *Client) CreateUser(policy *AdminPolicy, user string, password string
 // Supported by Aerospike Server v8.1+ Enterprise.
 func (clnt *Client) CreatePKIUser(policy *AdminPolicy, user string, roles []string) Error {
 	policy = clnt.getUsableAdminPolicy(policy)
-	noPassword := "nopassword"
 	serverMinVersion, _ := internal.Parse("8.1.0.0")
-
-	hash, err := hashPassword(noPassword)
-	if err != nil {
-		return err
-	}
+	hash := []byte(noPasswordHash)
 
 	// prepare the node.tendConn
 	node, err := clnt.cluster.GetRandomNode()
@@ -2036,6 +2035,10 @@ func (clnt *Client) DropUser(policy *AdminPolicy, user string) Error {
 // ChangePassword changes a user's password. Clear-text password will be hashed using bcrypt before sending to server.
 func (clnt *Client) ChangePassword(policy *AdminPolicy, user string, password string) Error {
 	policy = clnt.getUsableAdminPolicy(policy)
+
+	if fipsMode {
+		return errFIPSPasswordHash()
+	}
 
 	hash, err := hashPassword(password)
 	if err != nil {
