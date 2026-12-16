@@ -29,6 +29,9 @@ require (
 )
 
 retract (
+	// This release was tagged on the v6.16.2 commit and does not contain the CLIENT-6138 fix. Update to the latest version.
+	v6.16.3
+
 	// Scan/Query/Other streaming commands could put a faulty connection back to the pool after a cluster event where in certain conditions its contents would end up in another scan and mix the results.
 	[v6.2.1, v6.3.0]
 

@@ -1,5 +1,14 @@
 # Change History
 
+## December 16 2026: v6.16.4
+
+Minor backported fix release.
+
+- **Notes**
+  - [CLIENT-6309] v6.16.3 is retracted. Its tag points at the v6.16.2 commit, so it does not contain the CLIENT-6138 fix. Use v6.16.4 instead.
+- **Fixes**
+  - [CLIENT-6138] Fixed where BatchDelete returned PARAMETER_ERROR when FilterExpression was set only on BatchDeletePolicy.
+
 ## December 8 2026: v6.16.3
 
 Minor backported fix release.
