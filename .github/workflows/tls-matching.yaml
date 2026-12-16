@@ -19,7 +19,7 @@ permissions:
 jobs:
   tls-matching:
     name: cases
-    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/test-envs.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       environment: tls-matching
       conformance-ref: ad070c54237112d8cbab2df0b40144a2df43e5fc
