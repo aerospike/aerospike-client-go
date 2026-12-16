@@ -80,7 +80,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.profiles.outputs.profiles) }}
-    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@ad070c54237112d8cbab2df0b40144a2df43e5fc # main
+    uses: aerospike/aerospike-client-conformance/.github/workflows/l3-kind.yaml@64965257a0170345f405c2f3377ea816248d19f6 # main
     with:
       client-repository: ${{ github.repository }}
       commit: ${{ github.event.pull_request.head.sha || github.sha }}
