@@ -31,13 +31,13 @@ func errFIPSPasswordHash() Error {
 }
 
 // loginCredential returns the bcrypt credential a login with policy sends, or
-// nil when none is sent.
+// nil when none is sent. Only INTERNAL logins send one.
 func loginCredential(policy *ClientPolicy) ([]byte, Error) {
-	if fipsMode {
-		if policy.AuthMode == AuthModeInternal {
-			return nil, errFIPSInternalAuth()
-		}
+	if policy.AuthMode != AuthModeInternal {
 		return nil, nil
+	}
+	if fipsMode {
+		return nil, errFIPSInternalAuth()
 	}
 	return hashPassword(policy.Password)
 }
