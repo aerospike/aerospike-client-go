@@ -75,6 +75,8 @@ type Cluster struct {
 	usageShapeQuery  iatomic.Int
 	usageFilterAEL   iatomic.Int
 	usageFilterExp   iatomic.Int
+	usageObjMapRead  iatomic.Int
+	usageObjMapWrite iatomic.Int
 	invalidNodeCount iatomic.Int
 
 	// connectionsRecovering is the live TimeoutDelay salvage gauge
@@ -95,9 +97,13 @@ type Cluster struct {
 	validationTlsHandshakeFailure iatomic.Int
 	validationAuthFailure         iatomic.Int
 
+	// metricsStateMu serializes EnableMetrics, DisableMetrics and
+	// AddMetricsExporter, so each sees and applies one enable state. Take it
+	// before metricsMu.
+	metricsStateMu sync.Mutex
 	metricsMu      sync.Mutex
 	exporters      []*registeredExporter
-	appExporters   []*registeredExporter // AddExporter targets retained across FILE/NONE
+	appExporters   []*registeredExporter // registered exporters (AddMetricsExporter / AddExporter), kept whatever the exporter token
 	fileExporter   *FileMetricsExporter
 	exportStop     chan struct{}
 	exportWG       sync.WaitGroup
@@ -1797,6 +1803,9 @@ func (clstr *Cluster) MetricsEnabled() bool {
 func (clstr *Cluster) EnableMetrics(policy *MetricsPolicy) {
 	policy = normalizeMetricsPolicy(policy)
 
+	clstr.metricsStateMu.Lock()
+	defer clstr.metricsStateMu.Unlock()
+
 	prev := clstr.metricsPolicy.Get()
 	needReshape := metricsHistogramChanged(prev, policy)
 
@@ -1827,15 +1836,7 @@ func (clstr *Cluster) EnableMetrics(policy *MetricsPolicy) {
 	clstr.usageEnabled.Store(policy.UsageEnabled)
 	clstr.metricsEnabled.Store(true)
 
-	// installExporters / start|stop take metricsMu; they serialize with fanOutExport.
-	clstr.installExporters(policy)
-	if policy.periodicExportEnabled() && clstr.exporterCount() > 0 {
-		clstr.startMetricsExport(policy.Interval)
-	} else {
-		// NONE, or FILE with empty report_dir / CUSTOM with no exporters:
-		// collect without periodic Export.
-		clstr.stopMetricsExport()
-	}
+	clstr.applyExportSelection(policy)
 }
 
 func (clstr *Cluster) getNodeLabels() *Labels {
@@ -1884,6 +1885,9 @@ func (clstr *Cluster) getNodeLabels() *Labels {
 // Stops the export timer, then closes the client-owned file writer under
 // metricsMu so it cannot race an in-flight Export.
 func (clstr *Cluster) DisableMetrics() {
+	clstr.metricsStateMu.Lock()
+	defer clstr.metricsStateMu.Unlock()
+
 	clstr.metricsEnabled.Store(false)
 	clstr.operationalEnabled.Store(false)
 	clstr.usageEnabled.Store(false)

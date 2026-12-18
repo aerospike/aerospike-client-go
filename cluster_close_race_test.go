@@ -16,14 +16,15 @@ package aerospike
 
 import (
 	"runtime"
-	"sync"
 	"testing"
+	"time"
 
 	iatomic "github.com/aerospike/aerospike-client-go/v8/internal/atomic"
 )
 
-// Regression for Close vs waitTillStabilized tend: in-place partitionMap.cleanup()
-// raced with validate() because the initial tend goroutine is not joined.
+// Regression for Close vs the startup tend: waitTillStabilized's tend is not
+// joined by Close, so it may still be in partitionMap.validate(). Close must
+// wait for initTendsDone before cleanup() clears the table in place.
 func TestClusterCloseDoesNotRacePartitionValidate(t *testing.T) {
 	clstr := newTestCluster()
 	clstr.tendChannel = make(chan struct{})
@@ -32,10 +33,11 @@ func TestClusterCloseDoesNotRacePartitionValidate(t *testing.T) {
 		"test": newPartitions(_PARTITIONS, 2, false),
 	})
 
-	var wg sync.WaitGroup
-	wg.Add(1)
+	// Stand in for the startup tend.
+	initTendsDone := make(chan struct{})
+	clstr.initTendsDone = initTendsDone
 	go func() {
-		defer wg.Done()
+		defer close(initTendsDone)
 		for i := 0; i < 500; i++ {
 			_ = clstr.getPartitions().validate()
 		}
@@ -45,9 +47,18 @@ func TestClusterCloseDoesNotRacePartitionValidate(t *testing.T) {
 		runtime.Gosched()
 	}
 	clstr.Close()
-	wg.Wait()
+	<-initTendsDone
 
+	// The release closes the translator right after cleanup(); wait on that
+	// flag rather than read the table while cleanup() may be clearing it.
+	deadline := time.Now().Add(5 * time.Second)
+	for !clstr.translatorClosed.Get() {
+		if time.Now().After(deadline) {
+			t.Fatal("Close should release the partition table once the startup tends end")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	if len(clstr.getPartitions()) != 0 {
-		t.Fatalf("Close should replace the partition map with an empty one")
+		t.Fatal("Close should clean the partition table")
 	}
 }

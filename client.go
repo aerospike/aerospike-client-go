@@ -2343,33 +2343,49 @@ func (clnt *Client) MetricsEnabled() bool {
 // EnableMetrics enables the cluster command metrics gathering.
 // If the parameters for the histogram in the policy are different from the one already
 // on the cluster, the metrics will be reset.
-// When dynamic configuration includes a metrics block, enable/disable is owned by
-// YAML (metricsSyncCallBack); the API call is ignored with a warning.
+// When the client config file has a metrics section, that file owns the enable
+// state (metrics.enabled); the API call is ignored with a warning. A config file
+// without a metrics section does not affect this call.
 func (clnt *Client) EnableMetrics(policy *MetricsPolicy) {
-	if clnt.dynConfig == nil {
-		clnt.cluster.EnableMetrics(policy)
+	if clnt.configOwnsMetrics() {
+		logger.Logger.Warn("The client config file has a metrics section, which owns the metrics enable state. EnableMetrics is ignored; set metrics.enabled in the config file.")
 		return
 	}
-
-	// Atomically load config to avoid race conditions
-	currentConfig := clnt.dynConfig.config
-	if currentConfig == nil ||
-		currentConfig.Dynamic == nil ||
-		currentConfig.Dynamic.Metrics == nil {
-
-		clnt.cluster.EnableMetrics(policy)
-		return
-	}
-	logger.Logger.Warn("Dynamic configuration metrics section is present. Metrics cannot be enabled via the client API; use metrics.enabled in YAML.")
+	clnt.cluster.EnableMetrics(policy)
 }
 
 // DisableMetrics disables the cluster command metrics gathering.
+// Registered exporters stay registered. When the client config file has a
+// metrics section, the call is ignored with a warning.
 func (clnt *Client) DisableMetrics() {
-	if clnt.dynConfig != nil {
-		logger.Logger.Warn("Dynamic configuration is enabled. Metrics cannot be disabled via the client API.")
-	} else {
-		clnt.cluster.DisableMetrics()
+	if clnt.configOwnsMetrics() {
+		logger.Logger.Warn("The client config file has a metrics section, which owns the metrics enable state. DisableMetrics is ignored; set metrics.enabled in the config file.")
+		return
 	}
+	clnt.cluster.DisableMetrics()
+}
+
+// configOwnsMetrics reports whether the loaded client config file has a
+// metrics section, which then owns the metrics enable state.
+func (clnt *Client) configOwnsMetrics() bool {
+	if clnt.dynConfig == nil {
+		return false
+	}
+	currentConfig := clnt.dynConfig.config
+	return currentConfig != nil &&
+		currentConfig.Dynamic != nil &&
+		currentConfig.Dynamic.Metrics != nil
+}
+
+// AddMetricsExporter registers an exporter on the client. Registration is
+// independent of enable: the exporter stays registered across EnableMetrics,
+// DisableMetrics and config file changes, so this is how to add exporters when
+// a config file owns the metrics enable state. Periodic Export calls it when
+// MetricsPolicy.Exporter (metrics.exporter) is CUSTOM or omitted. Registering
+// the same exporter twice is a no-op. The application owns the exporter's
+// lifecycle; the client never closes it.
+func (clnt *Client) AddMetricsExporter(exporter MetricsExporter) {
+	clnt.cluster.AddMetricsExporter(exporter)
 }
 
 // MetricsSnapshot returns a point-in-time metrics snapshot. Always available;

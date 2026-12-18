@@ -293,6 +293,15 @@ func batchCommandAnyFilter(cmd batcher) *Expression {
 	return nil
 }
 
+// batchCommandObjectMapping reports a BatchGetObjects call
+// (feature.object_mapping.read).
+func batchCommandObjectMapping(cmd batcher) objectMappingUsage {
+	if c, ok := cmd.(*batchCommandGet); ok && c.objects != nil {
+		return objectMappingRead
+	}
+	return objectMappingNone
+}
+
 func firstBatchRecordFilter(records []BatchRecordIfc) *Expression {
 	for _, r := range records {
 		if f := batchRecordFilterExpression(r); f != nil {

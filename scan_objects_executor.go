@@ -30,7 +30,7 @@ func (clnt *Client) scanPartitionObjects(policy *ScanPolicy, tracker *partitionT
 	if policy != nil {
 		filter = policy.FilterExpression
 	}
-	metricsOn, sampled, callStart := clnt.beginPartitionCallMetrics(ttScan, filter)
+	metricsOn, sampled, callStart := clnt.beginPartitionObjectCallMetrics(ttScan, filter)
 
 	// for exponential backoff
 	interval := policy.SleepBetweenRetries

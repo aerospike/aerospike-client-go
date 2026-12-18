@@ -118,6 +118,7 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 	//Parse each message response and add it to the result array
 	cmd.dataOffset = 0
 	for cmd.dataOffset < receiveSize {
+		rowStart := cmd.dataOffset
 		if err := cmd.readBytes(int(_MSG_REMAINING_HEADER_SIZE)); err != nil {
 			return false, err
 		}
@@ -189,6 +190,8 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 				}
 			}
 		}
+
+		cmd.recordRowIn(cmd.rowNamespace(batchIndex), rowStart)
 	}
 	return true, nil
 }
@@ -288,6 +291,14 @@ func (cmd *batchCommandGet) Execute() Error {
 
 func (cmd *batchCommandGet) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {
 	return newBatchNodeListKeys(cluster, cmd.policy, cmd.keys, nil, cmd.sequenceAP, cmd.sequenceSC, cmd.batch, false)
+}
+
+// rowNamespace is the namespace of the row at batch index i.
+func (cmd *batchCommandGet) rowNamespace(i int) string {
+	if cmd.indexRecords != nil {
+		return cmd.indexRecords[i].Key.namespace
+	}
+	return cmd.keys[i].namespace
 }
 
 func (cmd *batchCommandGet) getNamespaces() iter.Seq2[string, uint64] {

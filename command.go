@@ -269,7 +269,12 @@ type baseCommand struct {
 	// Drawn once before the retry loop when metrics are enabled.
 	metricsSampled    bool
 	metricsSampledSet bool
-	usageBackground   bool
+	// attemptFailures counts the failed attempts recordAttemptFailure has
+	// recorded for this command.
+	attemptFailures int
+	usageBackground bool
+	// usageObjectMapping marks a GetObject / PutObject call for feature.object_mapping.*.
+	usageObjectMapping objectMappingUsage
 	// usageSkip suppresses feature.api.* for non data-plane commands (txn commit/abort
 	// internals). Connect/info/admin/UDF-register/index/truncate never reach executeAt.
 	usageSkip bool
@@ -285,6 +290,10 @@ type baseCommand struct {
 	// namespace.bytes_* only on RPC success.
 	attemptBytesOut int64
 	attemptBytesIn  int64
+	// splitRows is set on a sampled multi-key command, whose encoder and
+	// parser then record each row's bytes in nsBytes.
+	splitRows bool
+	nsBytes   nsByteSplit
 }
 
 //--------------------------------------------------
@@ -1284,6 +1293,7 @@ func (cmd *baseCommand) setBatchOperateIfcOffsets(
 	prev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		cmd.WriteUint32(uint32(index))
 
@@ -1361,6 +1371,10 @@ func (cmd *baseCommand) setBatchOperateIfcOffsets(
 			prev = record
 			verPrev = ver
 		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(record.key().namespace, cmd.dataOffset-rowStart)
+		}
 	}
 
 	cmd.WriteUint32At(uint32(cmd.dataOffset)-uint32(_MSG_TOTAL_HEADER_SIZE)-4, fieldSizeOffset)
@@ -1368,7 +1382,6 @@ func (cmd *baseCommand) setBatchOperateIfcOffsets(
 	cmd.markCompressed(policy)
 
 	return attr, nil
-
 }
 
 func (cmd *baseCommand) setBatchOperateRead(
@@ -1484,6 +1497,7 @@ func (cmd *baseCommand) setBatchOperateReadOffsets(
 	prev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		cmd.WriteUint32(uint32(index))
 
@@ -1525,6 +1539,10 @@ func (cmd *baseCommand) setBatchOperateReadOffsets(
 			prev = record
 			verPrev = ver
 		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(record.Key.namespace, cmd.dataOffset-rowStart)
+		}
 	}
 
 	cmd.WriteUint32At(uint32(cmd.dataOffset)-uint32(_MSG_TOTAL_HEADER_SIZE)-4, fieldSizeOffset)
@@ -1532,7 +1550,6 @@ func (cmd *baseCommand) setBatchOperateReadOffsets(
 	cmd.markCompressed(policy)
 
 	return attr, nil
-
 }
 
 func (cmd *baseCommand) setBatchOperate(
@@ -1675,6 +1692,7 @@ func (cmd *baseCommand) setBatchOperateOffsets(
 	keyPrev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		var ver *uint64
 		if len(versions) > 0 {
@@ -1710,6 +1728,10 @@ func (cmd *baseCommand) setBatchOperateOffsets(
 
 			keyPrev = key
 			verPrev = ver
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -1850,6 +1872,7 @@ func (cmd *baseCommand) setBatchUDFOffsets(
 	keyPrev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		cmd.WriteUint32(uint32(index))
 
@@ -1877,6 +1900,10 @@ func (cmd *baseCommand) setBatchUDFOffsets(
 			}
 			keyPrev = key
 			verPrev = ver
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -2139,6 +2166,7 @@ func (cmd *baseCommand) setBatchRead(policy *BatchPolicy, keys []*Key, batch *ba
 
 	prev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets[i]
 		cmd.WriteUint32(uint32(index))
 
@@ -2179,6 +2207,10 @@ func (cmd *baseCommand) setBatchRead(policy *BatchPolicy, keys []*Key, batch *ba
 			}
 
 			prev = key
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -2276,6 +2308,7 @@ func (cmd *baseCommand) setBatchIndexRead(policy *BatchPolicy, records []*BatchR
 
 	prev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets[i]
 		cmd.WriteUint32(uint32(index))
 
@@ -2322,6 +2355,10 @@ func (cmd *baseCommand) setBatchIndexRead(policy *BatchPolicy, records []*BatchR
 			}
 
 			prev = record
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -3931,6 +3968,14 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 	notFirstIteration := false
 	isClientTimeout := false
 	loopCount := 0
+	// connWait is set when the last loop only waited for a pooled connection
+	// and was not an attempt (Tech Spec §2.3), so the next loop is not a
+	// command retry.
+	connWait := false
+	// An exhausted pool is one failed attempt per call, however many loops
+	// the call spends waiting on it.
+	exhaustedCounted := false
+	failuresBefore := cmd.attemptFailures
 
 	// One metrics_on branch per user API call. Load metricsEnabled at most
 	// once here, cache on the command, and never re-check atomics on the hot path.
@@ -3950,7 +3995,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 						filter = bp.FilterExpression
 					}
 				}
-				cluster.recordUsage(ifc.commandType(), cmd.usageBackground, filter)
+				cluster.recordUsage(ifc.commandType(), cmd.usageBackground, filter, cmd.usageObjectMapping)
 			}
 			cmd.metricsSampled = cluster.decideOperationalSample()
 			if cmd.metricsSampled {
@@ -3958,6 +4003,8 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			}
 		}
 	}
+	cmd.splitRows = cmd.metricsSampled && ifc.getNamespace() == nil
+	cmd.nsBytes = nsByteSplit{}
 
 	var err Error
 	// Execute command until successful, timed out or maximum iterations have been reached.
@@ -3989,7 +4036,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		}
 
 		if notFirstIteration {
-			if cmd.metricsSampled {
+			if cmd.metricsSampled && !connWait {
 				if cluster := cmd.metricsCluster(); cluster != nil {
 					cluster.recordCommandRetry()
 				}
@@ -4045,9 +4092,11 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 				errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
 			}
 
-			// Node is currently inactive. Retry.
+			// Node is currently inactive. Retry. Nothing was sent, so keep
+			// connWait: a deadline after a pool wait still records its timeout.
 			continue
 		}
+		connWait = false
 
 		// Cached sampler / metrics_on decision from before the retry loop.
 		sampled := cmd.metricsSampled
@@ -4074,6 +4123,9 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		if sampled {
 			cmd.attemptBytesIn = 0
 			cmd.attemptBytesOut = 0
+			if cmd.splitRows {
+				cmd.nsBytes.reset()
+			}
 			start := time.Now()
 			cmd.conn, err = ifc.getConnection(policy)
 			// Capture connection acquire time.
@@ -4090,8 +4142,13 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 			applyTransactionErrorMetrics(cmd.node)
 
-			poolExhausted := errors.Is(err, ErrConnectionPoolExhausted)
-			poolEmpty := errors.Is(err, ErrConnectionPoolEmpty)
+			// ErrConnectionPoolEmpty and ErrConnectionPoolExhausted share a
+			// result code, and errors.Is matches on the result code, so it
+			// cannot tell them apart. noConn keeps that match for the existing
+			// control flow; isConstError separates the two for metrics.
+			noConn := errors.Is(err, ErrConnectionPoolEmpty)
+			poolExhausted := isConstError(err, ErrConnectionPoolExhausted)
+			poolEmpty := noConn && !poolExhausted
 
 			if poolExhausted && cmd.node.metricsEnabled() {
 				cmd.node.stats.ConnectionsPoolExhausted.IncrementAndGet()
@@ -4099,21 +4156,42 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 			// ExitFast before commandSentCounter-- so the loop-exit .iter() still
 			// maps to Iteration 0 (iter sets Iteration = counter-1).
-			if policy.ExitFastOnExhaustedConnectionPool && poolExhausted {
-				// Pool exhausted is not a client timeout.
+			if policy.ExitFastOnExhaustedConnectionPool && noConn {
+				// The call returns this error: one failed attempt, not a client timeout.
 				cmd.recordAttemptFailure(ifc, err, false)
 				break
 			}
 
-			if poolEmpty || poolExhausted {
-				// Pool empty on first loop can mean wait-for-conn timed out; treat
-				// as client timeout. Exhausted (at capacity) is a distinct error.
-				if poolEmpty && loopCount == 1 {
+			if noConn {
+				// No connection on the first loop can mean wait-for-conn timed out;
+				// treat as client timeout for replica selection in prepareRetry.
+				if loopCount == 1 {
 					isClientTimeout = true
 				}
 				// if the connection pool is empty, we still haven't tried
 				// the command to increase the iteration count.
 				cmd.commandSentCounter--
+			}
+			if poolEmpty {
+				// Waiting for a pooled connection is not an attempt (Tech Spec
+				// §2.3): nothing was sent, so record no failure, and the next
+				// loop is not a command retry.
+				connWait = true
+				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
+				continue
+			}
+			if poolExhausted {
+				// The first refusal in this call is its failed attempt; later
+				// refusals are the same wait (node.connections.pool.exhausted
+				// still counts each one).
+				if exhaustedCounted {
+					connWait = true
+				} else {
+					exhaustedCounted = true
+					cmd.recordAttemptFailure(ifc, err, false)
+				}
+				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
+				continue
 			}
 			cmd.recordAttemptFailure(ifc, err, isClientTimeout)
 			logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
@@ -4295,6 +4373,11 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 	if cmd.node != nil && cmd.node.cluster != nil {
 		cmd.node.cluster.totalTimeoutExceededCount.GetAndIncrement()
 	}
+	if connWait && cmd.attemptFailures == failuresBefore {
+		// The deadline passed while waiting for a pooled connection and the
+		// call has recorded no failure, so record its client timeout once.
+		cmd.recordAttemptFailure(ifc, ErrTimeout.err(), true)
+	}
 	return chainErrors(ErrTimeout.err(), errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
 }
 
@@ -4398,9 +4481,104 @@ func applySharedBytesOnSuccess(cmd *baseCommand, ifc command) {
 	if in == 0 && out == 0 {
 		return
 	}
+	if cmd.splitRows && cmd.nsBytes.mixed() {
+		cmd.nsBytes.apply(&cmd.node.stats, in, out)
+		return
+	}
 	cmd.forEachNS(ifc, func(ns string) {
 		cmd.node.stats.addSharedBytes(ns, in, out)
 	})
+}
+
+// nsByteSplit holds the row bytes of a sub-batch per namespace, so a
+// sub-batch with keys from several namespaces splits its bytes across them in
+// proportion to each namespace's row bytes (Tech Spec §2.3). The first row's
+// namespace is the command's own; it also takes bytes that belong to no row.
+// It allocates only when a second namespace appears.
+type nsByteSplit struct {
+	seen   bool
+	first  nsRowBytes
+	others []nsRowBytes
+}
+
+type nsRowBytes struct {
+	ns      string
+	in, out int64
+}
+
+func (s *nsByteSplit) row(ns string) *nsRowBytes {
+	if !s.seen {
+		s.first.ns, s.seen = ns, true
+		return &s.first
+	}
+	if s.first.ns == ns {
+		return &s.first
+	}
+	for i := range s.others {
+		if s.others[i].ns == ns {
+			return &s.others[i]
+		}
+	}
+	s.others = append(s.others, nsRowBytes{ns: ns})
+	return &s.others[len(s.others)-1]
+}
+
+func (s *nsByteSplit) addIn(ns string, n int) {
+	s.row(ns).in += int64(n)
+}
+
+func (s *nsByteSplit) addOut(ns string, n int) {
+	s.row(ns).out += int64(n)
+}
+
+// recordRowIn records the response bytes of the row that started at
+// rowStart. Call it on every path that leaves a fully read row.
+func (cmd *baseCommand) recordRowIn(ns string, rowStart int) {
+	if cmd.splitRows {
+		cmd.nsBytes.addIn(ns, cmd.dataOffset-rowStart)
+	}
+}
+
+// mixed reports rows from more than one namespace.
+func (s *nsByteSplit) mixed() bool {
+	return len(s.others) > 0
+}
+
+// reset zeroes the counts for a new attempt and keeps the namespaces.
+func (s *nsByteSplit) reset() {
+	s.first.in, s.first.out = 0, 0
+	for i := range s.others {
+		s.others[i].in, s.others[i].out = 0, 0
+	}
+}
+
+// apply adds the attempt's totals to each namespace. Each namespace gets its
+// row bytes and the first namespace the rest, so they add up to the totals.
+func (s *nsByteSplit) apply(stats *nodeStats, totalIn, totalOut int64) {
+	sumIn, sumOut := s.first.in, s.first.out
+	for _, r := range s.others {
+		sumIn += r.in
+		sumOut += r.out
+	}
+	restIn, restOut := totalIn, totalOut
+	for _, r := range s.others {
+		in := rowShare(totalIn, r.in, sumIn)
+		out := rowShare(totalOut, r.out, sumOut)
+		restIn -= in
+		restOut -= out
+		stats.addSharedBytes(r.ns, in, out)
+	}
+	stats.addSharedBytes(s.first.ns, restIn, restOut)
+}
+
+// rowShare is one namespace's part of total: its row bytes, or a part of
+// total in proportion to them when compression makes the rows add up to more
+// than total.
+func rowShare(total, rows, sum int64) int64 {
+	if sum <= total {
+		return rows
+	}
+	return total * rows / sum
 }
 
 // metricsCluster returns a cluster pointer already known to the command.
@@ -4481,6 +4659,13 @@ func isClientOriginTimeout(err Error) bool {
 	return !isServerError(err)
 }
 
+// isConstError reports whether err is exactly the constant error c: the same
+// result code and message. errors.Is matches on the result code alone.
+func isConstError(err Error, c *constAerospikeError) bool {
+	ae, ok := err.(*AerospikeError)
+	return ok && ae.ResultCode == c.ResultCode && ae.msg == c.msg
+}
+
 // recordAttemptFailure increments shared namespace.* error/timeout split counters for
 // one failed wire/setup attempt (Java SDK-aligned). Call on intermediate failures
 // that later succeed via retry as well as terminal failure. Do not record latency
@@ -4490,6 +4675,7 @@ func (cmd *baseCommand) recordAttemptFailure(ifc command, err Error, clientTimeo
 	if err == nil || !cmd.metricsSampled || cmd.node == nil {
 		return
 	}
+	cmd.attemptFailures++
 	if clientTimeout {
 		cmd.forEachNS(ifc, func(ns string) {
 			cmd.node.stats.addSharedError(ns, types.TIMEOUT, true)

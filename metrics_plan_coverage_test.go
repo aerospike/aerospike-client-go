@@ -225,7 +225,7 @@ func TestUsageAdvancesOnFailedCallLatencyDoesNot(t *testing.T) {
 	defer clstr.DisableMetrics()
 
 	client := &Client{cluster: clstr}
-	_, sampled, start := client.beginCallMetrics(ttGet, false, nil)
+	_, sampled, start := client.beginCallMetrics(ttGet, false, nil, objectMappingNone)
 	if clstr.usageBlocking.Get() != 1 || clstr.usageShapePoint.Get() != 1 {
 		t.Fatalf("usage must record at call start (before outcome), blocking=%d point=%d",
 			clstr.usageBlocking.Get(), clstr.usageShapePoint.Get())
@@ -241,7 +241,7 @@ func TestUsageAdvancesOnFailedCallLatencyDoesNot(t *testing.T) {
 	}
 
 	// Success path still records latency.
-	_, sampled, start = client.beginCallMetrics(ttGet, false, nil)
+	_, sampled, start = client.beginCallMetrics(ttGet, false, nil, objectMappingNone)
 	client.endPartitionCallMetrics(sampled, start, LatencyRead, nil)
 	lat = clstr.clusterLatencies[LatencyRead].Clone()
 	if lat.Count != 1 {
@@ -262,7 +262,7 @@ func TestUsageOnOperationalOff(t *testing.T) {
 	if clstr.decideOperationalSample() {
 		t.Fatal("operational off → sampler must not sample")
 	}
-	clstr.recordUsage(ttGet, false, nil)
+	clstr.recordUsage(ttGet, false, nil, objectMappingNone)
 	if clstr.usageBlocking.Get() != 1 {
 		t.Fatalf("usage must advance with operational off, got %d", clstr.usageBlocking.Get())
 	}
@@ -281,7 +281,7 @@ func TestOneSampleDecisionPerCallNoRedrawOnChild(t *testing.T) {
 	defer clstr.DisableMetrics()
 
 	client := &Client{cluster: clstr}
-	_, sampled, _ := client.beginCallMetrics(ttBatchRead, false, nil)
+	_, sampled, _ := client.beginCallMetrics(ttBatchRead, false, nil, objectMappingNone)
 	if clstr.commandCount.Get() != 1 {
 		t.Fatalf("parent draw records command.count once, got %d", clstr.commandCount.Get())
 	}
@@ -376,7 +376,7 @@ func TestLatencyScopesClusterNamespaceConn(t *testing.T) {
 	nd.stats.addConnLatency(p.elapsedUnits(2 * time.Millisecond))
 
 	snap := clstr.buildMetricsSnapshot(false)
-	if len(snap.Latencies) == 0 || snap.Latencies[LatencyRead].Count != 1 {
+	if latencyOfType(snap.Latencies, LatencyRead).Count != 1 {
 		t.Fatalf("snapshot cluster.latency.read: %+v", snap.Latencies)
 	}
 	if len(snap.Nodes) != 1 {
@@ -390,7 +390,7 @@ func TestLatencyScopesClusterNamespaceConn(t *testing.T) {
 	for _, nss := range nodeSnap.Namespaces {
 		if nss.Namespace == "test" {
 			foundNS = true
-			if len(nss.Latencies) == 0 || nss.Latencies[LatencyRead].Count != 1 {
+			if latencyOfType(nss.Latencies, LatencyRead).Count != 1 {
 				t.Fatalf("namespace.latency.read: %+v", nss.Latencies)
 			}
 		}
@@ -405,8 +405,8 @@ func TestExporterSelectionSpec35(t *testing.T) {
 	// (a) exporter not set + non-empty report_dir → file writer requested.
 	a := &MetricsPolicy{ReportDir: "/tmp/metrics"}
 	a = normalizeMetricsPolicy(a)
-	if a.exporterToken() != MetricsExporterFile || !a.fileExporterRequested() {
-		t.Fatalf("(a) omitted exporter + report_dir → FILE writer, got token=%q requested=%v",
+	if a.exporterToken() != metricsExporterOmitted || !a.fileExporterRequested() {
+		t.Fatalf("(a) omitted exporter + report_dir → file writer, got token=%q requested=%v",
 			a.exporterToken(), a.fileExporterRequested())
 	}
 

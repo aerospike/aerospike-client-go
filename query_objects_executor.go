@@ -30,7 +30,7 @@ func (clnt *Client) queryPartitionObjects(policy *QueryPolicy, tracker *partitio
 	if policy != nil {
 		filter = policy.FilterExpression
 	}
-	metricsOn, sampled, callStart := clnt.beginPartitionCallMetrics(ttQuery, filter)
+	metricsOn, sampled, callStart := clnt.beginPartitionObjectCallMetrics(ttQuery, filter)
 
 	// for exponential backoff
 	interval := policy.SleepBetweenRetries

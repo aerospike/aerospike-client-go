@@ -14,7 +14,12 @@
 
 package aerospike
 
-import "time"
+import (
+	"fmt"
+	"time"
+
+	hist "github.com/aerospike/aerospike-client-go/v8/types/histogram"
+)
 
 // LatencyUnit is the unit used when recording shared latency histograms.
 type LatencyUnit int
@@ -31,6 +36,18 @@ func (u LatencyUnit) String() string {
 		return "microseconds"
 	}
 	return "milliseconds"
+}
+
+// MarshalText writes the unit as "milliseconds" or "microseconds", so the
+// snapshot's latency_unit reads as the config value does.
+func (u LatencyUnit) MarshalText() ([]byte, error) {
+	return []byte(u.String()), nil
+}
+
+// UnmarshalText reads a unit written by MarshalText.
+func (u *LatencyUnit) UnmarshalText(b []byte) error {
+	*u = parseLatencyUnit(string(b))
+	return nil
 }
 
 func parseLatencyUnit(s string) LatencyUnit {
@@ -68,6 +85,40 @@ func (t LatencyType) String() string {
 		return "query"
 	default:
 		return "unknown"
+	}
+}
+
+// MarshalText writes the latency class name (conn, read, write, batch,
+// query), the value of the latency_type export label.
+func (t LatencyType) MarshalText() ([]byte, error) {
+	return []byte(t.String()), nil
+}
+
+// UnmarshalText reads a latency class written by MarshalText.
+func (t *LatencyType) UnmarshalText(b []byte) error {
+	for lt := LatencyConn; lt < latencyTypeMax; lt++ {
+		if lt.String() == string(b) {
+			*t = lt
+			return nil
+		}
+	}
+	return fmt.Errorf("unknown latency type %q", string(b))
+}
+
+// sharedCallLatencyTypes are the cluster and namespace latency classes, in
+// snapshot order. Connection-open latency is node-scoped only.
+var sharedCallLatencyTypes = [...]LatencyType{LatencyRead, LatencyWrite, LatencyBatch, LatencyQuery}
+
+// latencySnapshotOf copies one shared latency series into the snapshot shape.
+func latencySnapshotOf(h *hist.SyncLatencyBuckets, t LatencyType) LatencySnapshot {
+	c := h.Clone()
+	return LatencySnapshot{
+		Type:         t,
+		BucketCounts: append([]uint64(nil), c.Buckets...),
+		Min:          c.Min,
+		Max:          c.Max,
+		Sum:          c.Sum,
+		Count:        c.Count,
 	}
 }
 
@@ -147,8 +198,9 @@ type MetricsSnapshot struct {
 	NodesDepartedPossiblyMore bool                 `json:"nodes_departed_possibly_more"`
 	ClusterAggregated         *NodeMetricsSnapshot `json:"cluster_aggregated,omitempty"`
 
-	// Latencies is cluster.latency.{read,write,batch,query}.
-	// LatencyConn slot is unused — connection-open lives on NodeMetricsSnapshot.ConnLatency.
+	// Latencies is cluster.latency.{read,write,batch,query}: always these four
+	// entries, in that order, zero where nothing was recorded. Find one by
+	// Type. Connection-open latency is NodeMetricsSnapshot.ConnLatency.
 	Latencies []LatencySnapshot `json:"latencies"`
 
 	// BatchPartialFailure is batch.partial_failure (SHOULD).
@@ -219,6 +271,11 @@ type ConnectionMetricsSnapshot struct {
 }
 
 // NamespaceMetricsSnapshot is operational per-namespace data.
+//
+// A namespace has no entry on a node until an operational series records
+// something for it there (a latency sample, bytes, or an error, timeout or
+// split counter). From then on the entry carries every field and all four
+// latency types. The off→on EnableMetrics edge clears namespace entries.
 type NamespaceMetricsSnapshot struct {
 	Namespace string `json:"namespace"`
 
@@ -231,8 +288,9 @@ type NamespaceMetricsSnapshot struct {
 	BytesIn        int64 `json:"bytes_in"`
 	BytesOut       int64 `json:"bytes_out"`
 
-	// Shared MUST namespace.latency.{read,write,batch,query}. LatencyConn slot
-	// is unused here (node.latency.conn on NodeMetricsSnapshot).
+	// Latencies is namespace.latency.{read,write,batch,query}: always these
+	// four entries, in that order, zero where nothing was recorded. Find one
+	// by Type. Connection-open latency is NodeMetricsSnapshot.ConnLatency.
 	Latencies []LatencySnapshot `json:"latencies"`
 
 	// Language-optional per-command phase histograms for this namespace.
@@ -271,7 +329,6 @@ type CommandMetricsSnapshot struct {
 }
 
 // UsageMetricsSnapshot is client-wide feature.* counters.
-// Object-mapping counters are omitted — this client has no OM APIs.
 type UsageMetricsSnapshot struct {
 	Blocking   int64 `json:"blocking"`
 	Deferred   int64 `json:"deferred"`
@@ -281,4 +338,10 @@ type UsageMetricsSnapshot struct {
 	ShapeQuery int64 `json:"shape_query"`
 	FilterAEL  int64 `json:"filter_ael"`
 	FilterExp  int64 `json:"filter_exp"`
+
+	// ObjectMappingRead is feature.object_mapping.read: GetObject,
+	// BatchGetObjects and the *Objects scan/query APIs.
+	ObjectMappingRead int64 `json:"object_mapping_read"`
+	// ObjectMappingWrite is feature.object_mapping.write: PutObject.
+	ObjectMappingWrite int64 `json:"object_mapping_write"`
 }

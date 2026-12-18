@@ -42,7 +42,7 @@ func (clnt *Client) batchExecute(policy *BatchPolicy, batchNodes []*batchNode, c
 		if ct == ttNone {
 			ct = ttBatchRead
 		}
-		clnt.cluster.recordUsage(ct, false, filter)
+		clnt.cluster.recordUsage(ct, false, filter, batchCommandObjectMapping(cmd))
 		sampled = clnt.cluster.decideOperationalSample()
 		if sampled {
 			clnt.cluster.recordCommandCount()

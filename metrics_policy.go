@@ -37,10 +37,16 @@ const (
 
 	// MetricsExporterNone collects without periodic Export calls (metrics.exporter: NONE).
 	MetricsExporterNone = "NONE"
-	// MetricsExporterFile selects the client-owned metrics file writer (FILE).
+	// MetricsExporterFile runs only the client-owned metrics file writer (FILE),
+	// and only when ReportDir is set. Registered exporters are not called.
 	MetricsExporterFile = "FILE"
-	// MetricsExporterCustom calls Export on exporters registered via AddExporter (CUSTOM).
+	// MetricsExporterCustom runs only the registered exporters (CUSTOM).
+	// ReportDir does not install a file writer.
 	MetricsExporterCustom = "CUSTOM"
+
+	// metricsExporterOmitted is an unset Exporter: the registered exporters,
+	// in registration order, plus the file writer when ReportDir is set.
+	metricsExporterOmitted = ""
 )
 
 // MetricsPolicy specifies client metrics collection and periodic export configuration.
@@ -127,10 +133,19 @@ type MetricsPolicy struct {
 	// is normalized / applied (same floor as the file writer).
 	ReportSizeLimit int64
 
-	// Exporter is the YAML metrics.exporter token: NONE | FILE | CUSTOM.
-	// NONE: collect but do not call Export. FILE: built-in MetricsWriter when
-	// ReportDir is set. CUSTOM: Export to AddExporter list only.
+	// Exporter is the YAML metrics.exporter token: NONE | FILE | CUSTOM, or
+	// empty (omitted).
+	//
+	//  - omitted: every registered exporter (Client.AddMetricsExporter or
+	//    AddExporter), in registration order, plus the file writer when
+	//    ReportDir is set.
+	//  - FILE: only the file writer, when ReportDir is set.
+	//  - CUSTOM: only the registered exporters.
+	//  - NONE: collect without calling Export.
+	//
 	// Custom exporters are never selected by class name from YAML.
+	//
+	// Default: omitted
 	Exporter string
 
 	// exporters is the application-registered list (copied on EnableMetrics).
@@ -142,7 +157,10 @@ type MetricsPolicy struct {
 	Labels *Labels
 }
 
-// AddExporter registers a custom exporter. The snapshot is pushed on Interval.
+// AddExporter registers a custom exporter when this policy is passed to
+// EnableMetrics. It joins the same list as Client.AddMetricsExporter and stays
+// registered after DisableMetrics. Prefer Client.AddMetricsExporter when a
+// config file owns the metrics enable state.
 func (mp *MetricsPolicy) AddExporter(e MetricsExporter) {
 	if mp == nil || e == nil {
 		return
@@ -214,7 +232,7 @@ func DefaultMetricsPolicy() *MetricsPolicy {
 		SamplerRange:       defaultSamplerRange,
 		SamplerThreshold:   defaultSamplerThreshold,
 		Interval:           defaultMetricsExportInterval,
-		Exporter:           MetricsExporterFile,
+		Exporter:           metricsExporterOmitted,
 		Labels:             NewLabels(),
 	}
 }
@@ -380,16 +398,17 @@ func coerceExportInterval(v any) (time.Duration, bool) {
 	return 0, false
 }
 
-// normalizeExporterToken maps policy/YAML exporter values to NONE|FILE|CUSTOM.
-// Empty defaults to FILE (legacy EnableMetrics + report_dir convenience).
-// learn_metrics_file / none are accepted as aliases during migration.
+// normalizeExporterToken maps policy/YAML exporter values to NONE|FILE|CUSTOM,
+// or "" when omitted. learn_metrics_file is accepted as an alias of FILE.
 func normalizeExporterToken(s string) string {
 	switch strings.ToUpper(strings.TrimSpace(s)) {
+	case metricsExporterOmitted:
+		return metricsExporterOmitted
 	case MetricsExporterNone:
 		return MetricsExporterNone
 	case MetricsExporterCustom:
 		return MetricsExporterCustom
-	case MetricsExporterFile, "", "LEARN_METRICS_FILE":
+	case MetricsExporterFile, "LEARN_METRICS_FILE":
 		return MetricsExporterFile
 	default:
 		// Unknown tokens do not install the file writer; treat as CUSTOM.
@@ -399,7 +418,7 @@ func normalizeExporterToken(s string) string {
 
 func (mp *MetricsPolicy) exporterToken() string {
 	if mp == nil {
-		return MetricsExporterFile
+		return metricsExporterOmitted
 	}
 	return normalizeExporterToken(mp.Exporter)
 }
@@ -409,11 +428,25 @@ func (mp *MetricsPolicy) periodicExportEnabled() bool {
 	return mp != nil && mp.exporterToken() != MetricsExporterNone
 }
 
-// fileExporterRequested is true when Exporter is FILE and report_dir is set.
-// report_dir alone never enables collection; enable still comes from
-// EnableMetrics / metrics.enabled.
+// fileExporterRequested is true when Exporter is FILE or omitted and
+// report_dir is set. report_dir alone never enables collection; enable still
+// comes from EnableMetrics / metrics.enabled.
 func (mp *MetricsPolicy) fileExporterRequested() bool {
-	return mp != nil && mp.ReportDir != "" && mp.exporterToken() == MetricsExporterFile
+	if mp == nil || mp.ReportDir == "" {
+		return false
+	}
+	token := mp.exporterToken()
+	return token == MetricsExporterFile || token == metricsExporterOmitted
+}
+
+// registeredExportersSelected is true when periodic Export calls the
+// registered exporters: Exporter CUSTOM or omitted.
+func (mp *MetricsPolicy) registeredExportersSelected() bool {
+	if mp == nil {
+		return true
+	}
+	token := mp.exporterToken()
+	return token == MetricsExporterCustom || token == metricsExporterOmitted
 }
 
 func (mp *MetricsPolicy) fileExportDir() string {

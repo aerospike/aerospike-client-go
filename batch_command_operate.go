@@ -90,6 +90,7 @@ func (cmd *batchCommandOperate) parseRecordResults(ifc command, receiveSize int)
 	//Parse each message response and add it to the result array
 	cmd.dataOffset = 0
 	for cmd.dataOffset < receiveSize {
+		rowStart := cmd.dataOffset
 		if err := cmd.readBytes(int(_MSG_REMAINING_HEADER_SIZE)); err != nil {
 			return false, err
 		}
@@ -145,6 +146,7 @@ func (cmd *batchCommandOperate) parseRecordResults(ifc command, receiveSize int)
 				} else {
 					cmd.records[batchIndex].setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.commandSentCounter), cmd.metricsSampled)
 				}
+				cmd.recordRowIn(cmd.records[batchIndex].key().namespace, rowStart)
 
 				// If cmd is the end marker of the response, do not proceed further
 				// if (info3 & _INFO3_LAST) == _INFO3_LAST {
@@ -155,6 +157,7 @@ func (cmd *batchCommandOperate) parseRecordResults(ifc command, receiveSize int)
 			}
 
 			cmd.records[batchIndex].setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.commandSentCounter), cmd.metricsSampled)
+			cmd.recordRowIn(cmd.records[batchIndex].key().namespace, rowStart)
 
 			// If cmd is the end marker of the response, do not proceed further
 			if (info3 & _INFO3_LAST) == _INFO3_LAST {
@@ -186,6 +189,8 @@ func (cmd *batchCommandOperate) parseRecordResults(ifc command, receiveSize int)
 				}
 			}
 		}
+
+		cmd.recordRowIn(cmd.records[batchIndex].key().namespace, rowStart)
 	}
 
 	return true, nil

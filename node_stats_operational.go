@@ -268,42 +268,27 @@ func (n *nodeStats) snapshotNamespaces() []NamespaceMetricsSnapshot {
 			DeviceOverload: int64(op.DeviceOverload.Get()),
 			BytesIn:        int64(op.BytesIn.Get()),
 			BytesOut:       int64(op.BytesOut.Get()),
-			Latencies:      make([]LatencySnapshot, latencyTypeMax),
+			Latencies:      make([]LatencySnapshot, 0, len(sharedCallLatencyTypes)),
 		}
-		for i := range op.Latencies {
-			c := op.Latencies[i].Clone()
-			item.Latencies[i] = LatencySnapshot{
-				Type:         LatencyType(i),
-				BucketCounts: append([]uint64(nil), c.Buckets...),
-				Min:          c.Min,
-				Max:          c.Max,
-				Sum:          c.Sum,
-				Count:        c.Count,
-			}
+		for _, lt := range sharedCallLatencyTypes {
+			item.Latencies = append(item.Latencies, latencySnapshotOf(&op.Latencies[lt], lt))
 		}
 		byNS[ns] = len(out)
 		out = append(out, item)
 		return true
 	})
 
-	// Overlay language-optional per-command phase histograms.
+	// Overlay language-optional per-command phase histograms onto existing
+	// entries only. A namespace gets an entry from its first operational
+	// event, not from phase histograms, which the off→on edge does not clear.
 	n.DetailedMetrics.Range(func(key, value any) bool {
-		ns := key.(string)
-		arr := value.(*detailedMetricsArray)
-		cmds := snapshotCommandMetrics(arr)
-		if len(cmds) == 0 {
+		idx, ok := byNS[key.(string)]
+		if !ok {
 			return true
 		}
-		if idx, ok := byNS[ns]; ok {
+		if cmds := snapshotCommandMetrics(value.(*detailedMetricsArray)); len(cmds) > 0 {
 			out[idx].Commands = cmds
-			return true
 		}
-		byNS[ns] = len(out)
-		out = append(out, NamespaceMetricsSnapshot{
-			Namespace: ns,
-			Latencies: make([]LatencySnapshot, latencyTypeMax),
-			Commands:  cmds,
-		})
 		return true
 	})
 	return out

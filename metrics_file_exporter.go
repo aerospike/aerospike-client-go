@@ -29,7 +29,7 @@ import (
 const metricsFileMinSize = 1_000_000
 
 // FileMetricsExporter is the client-owned metrics log writer installed when
-// MetricsPolicy.Exporter is FILE and ReportDir is set (YAML metrics.exporter: FILE).
+// MetricsPolicy.Exporter is FILE or omitted and ReportDir is set.
 //
 // This client never shipped a learn-metrics file before, so the format is v3
 // snake_case end-to-end (same naming as dynamic config / Rust snapshot JSON) and
@@ -207,7 +207,7 @@ func formatMetricsFileHeader(columns, shift int, unit LatencyUnit) string {
 	// omits async placeholders). recover_queue_size is the live TimeoutDelay salvage gauge.
 	b.WriteString(" header(4)")
 	b.WriteString(" cluster[name,client_type,client_version,app_id,label[],cpu,mem,recover_queue_size,invalid_node_count,command_count,command_retries,batch_partial_failure,validation_open_failure,validation_tls_handshake_failure,validation_auth_failure,latency[],feature[],node[]]")
-	b.WriteString(" feature[blocking,deferred,background,shape_point,shape_batch,shape_query,filter_ael,filter_exp]")
+	b.WriteString(" feature[blocking,deferred,background,shape_point,shape_batch,shape_query,filter_ael,filter_exp,object_mapping_read,object_mapping_write]")
 	b.WriteString(" label[name,value]")
 	b.WriteString(" node[name,address,port,conn,connection_open_failure,connection_tls_handshake_failure,connection_auth_failure,conn_latency,namespace[]]")
 	b.WriteString(" conn[in_use,in_pool,opened,closed]")
@@ -270,10 +270,11 @@ func writeFeatureSegment(b *strings.Builder, s *MetricsSnapshot) {
 		return
 	}
 	u := s.Usage
-	fmt.Fprintf(b, "[%d,%d,%d,%d,%d,%d,%d,%d]",
+	fmt.Fprintf(b, "[%d,%d,%d,%d,%d,%d,%d,%d,%d,%d]",
 		u.Blocking, u.Deferred, u.Background,
 		u.ShapePoint, u.ShapeBatch, u.ShapeQuery,
-		u.FilterAEL, u.FilterExp)
+		u.FilterAEL, u.FilterExp,
+		u.ObjectMappingRead, u.ObjectMappingWrite)
 }
 
 func writeClusterLatencies(b *strings.Builder, s *MetricsSnapshot) {

@@ -57,6 +57,7 @@ func (clnt *Client) PutObject(policy *WritePolicy, key *Key, obj any) (err Error
 	if err != nil {
 		return err
 	}
+	command.usageObjectMapping = objectMappingWrite
 
 	res := command.Execute()
 	return res
@@ -83,6 +84,7 @@ func (clnt *Client) GetObject(policy *BasePolicy, key *Key, obj any) Error {
 	}
 
 	command.object = &rval
+	command.usageObjectMapping = objectMappingRead
 	return command.Execute()
 }
 

@@ -48,7 +48,18 @@ func (clstr *Cluster) decideOperationalSample() bool {
 	return int(rand.Uint64()%uint64(r)) < policy.SamplerThreshold
 }
 
-func (clstr *Cluster) recordUsage(ct commandType, background bool, filter *Expression) {
+// objectMappingUsage marks a public call that goes through the reflection
+// object-mapping API (GetObject, PutObject, BatchGetObjects, *Objects scans and
+// queries) for feature.object_mapping.{read,write}.
+type objectMappingUsage uint8
+
+const (
+	objectMappingNone objectMappingUsage = iota
+	objectMappingRead
+	objectMappingWrite
+)
+
+func (clstr *Cluster) recordUsage(ct commandType, background bool, filter *Expression, om objectMappingUsage) {
 	// Caller already checked metricsEnabled and skipped non data-plane commands.
 	// Usage is off by default. feature.api.* plus shape + filter when enabled.
 	if !clstr.usageEnabled.Load() {
@@ -69,6 +80,12 @@ func (clstr *Cluster) recordUsage(ct commandType, background bool, filter *Expre
 			clstr.usageBlocking.IncrementAndGet()
 			clstr.usageShapePoint.IncrementAndGet()
 		}
+	}
+	switch om {
+	case objectMappingRead:
+		clstr.usageObjMapRead.IncrementAndGet()
+	case objectMappingWrite:
+		clstr.usageObjMapWrite.IncrementAndGet()
 	}
 	if filter != nil {
 		if filter.isAELFilter() {
@@ -114,18 +131,12 @@ func (clstr *Cluster) reshapeClusterLatencies(policy *MetricsPolicy) {
 	}
 }
 
+// snapshotClusterLatencies returns cluster.latency.{read,write,batch,query},
+// all four always present.
 func (clstr *Cluster) snapshotClusterLatencies() []LatencySnapshot {
-	out := make([]LatencySnapshot, latencyTypeMax)
-	for i := range clstr.clusterLatencies {
-		c := clstr.clusterLatencies[i].Clone()
-		out[i] = LatencySnapshot{
-			Type:         LatencyType(i),
-			BucketCounts: append([]uint64(nil), c.Buckets...),
-			Min:          c.Min,
-			Max:          c.Max,
-			Sum:          c.Sum,
-			Count:        c.Count,
-		}
+	out := make([]LatencySnapshot, 0, len(sharedCallLatencyTypes))
+	for _, lt := range sharedCallLatencyTypes {
+		out = append(out, latencySnapshotOf(&clstr.clusterLatencies[lt], lt))
 	}
 	return out
 }
@@ -208,6 +219,8 @@ func (clstr *Cluster) resetMetricsSinceEnable() {
 	clstr.usageShapeQuery.Set(0)
 	clstr.usageFilterAEL.Set(0)
 	clstr.usageFilterExp.Set(0)
+	clstr.usageObjMapRead.Set(0)
+	clstr.usageObjMapWrite.Set(0)
 	for i := LatencyRead; i < latencyTypeMax; i++ {
 		clstr.clusterLatencies[i].Reset()
 	}
@@ -288,8 +301,6 @@ func (clstr *Cluster) installExporters(policy *MetricsPolicy) {
 	clstr.metricsMu.Lock()
 	defer clstr.metricsMu.Unlock()
 
-	token := policy.exporterToken()
-
 	// Merge previously registered app exporters with this policy's list so
 	// FILE/NONE toggles cannot drop AddExporter targets (re-enable rules).
 	existingApp := make([]*registeredExporter, 0, len(clstr.exporters)+len(clstr.appExporters))
@@ -341,10 +352,12 @@ func (clstr *Cluster) installExporters(policy *MetricsPolicy) {
 		clstr.fileExporter = nil
 	}
 
-	// FILE calls only the built-in writer. CUSTOM/NONE keep app exporters
-	// registered; periodicExportEnabled gates the export loop for NONE.
+	// Omitted: registered exporters in order, then the file writer.
+	// FILE: only the file writer. CUSTOM: only registered exporters.
+	// NONE: nothing (periodicExportEnabled also stops the loop). Registered
+	// exporters stay in appExporters whatever the token.
 	var kept []*registeredExporter
-	if token != MetricsExporterFile {
+	if policy.registeredExportersSelected() {
 		kept = app
 	}
 
@@ -360,6 +373,43 @@ func (clstr *Cluster) installExporters(policy *MetricsPolicy) {
 	}
 
 	clstr.exporters = kept
+}
+
+// AddMetricsExporter registers an exporter on the cluster, independent of
+// enable. It stays registered across EnableMetrics, DisableMetrics and config
+// file changes. When metrics are enabled the exporter joins periodic Export at
+// once.
+func (clstr *Cluster) AddMetricsExporter(e MetricsExporter) {
+	if clstr == nil || e == nil {
+		return
+	}
+	clstr.metricsStateMu.Lock()
+	defer clstr.metricsStateMu.Unlock()
+
+	clstr.metricsMu.Lock()
+	clstr.appExporters = append(clstr.appExporters, &registeredExporter{exporter: e})
+	clstr.metricsMu.Unlock()
+
+	if !clstr.metricsEnabled.Load() {
+		return
+	}
+	if policy := clstr.metricsPolicy.Get(); policy != nil {
+		clstr.applyExportSelection(policy)
+	}
+}
+
+// applyExportSelection installs the exporters policy selects and starts or
+// stops the periodic Export loop to match.
+func (clstr *Cluster) applyExportSelection(policy *MetricsPolicy) {
+	// installExporters / start|stop take metricsMu; they serialize with fanOutExport.
+	clstr.installExporters(policy)
+	if policy.periodicExportEnabled() && clstr.exporterCount() > 0 {
+		clstr.startMetricsExport(policy.Interval)
+	} else {
+		// NONE, or no selected exporter (FILE with empty report_dir, CUSTOM
+		// with nothing registered): collect without periodic Export.
+		clstr.stopMetricsExport()
+	}
 }
 
 // exporterCount returns the number of exporters that will receive periodic Export.
@@ -510,9 +560,9 @@ func (clstr *Cluster) fanOutExport(snap *MetricsSnapshot) bool {
 	}
 
 	type outcome struct {
-		reg            *registeredExporter
-		ok             bool
-		departedKeys   []string
+		reg          *registeredExporter
+		ok           bool
+		departedKeys []string
 	}
 	results := make([]outcome, 0, len(toCall))
 	for _, p := range toCall {
@@ -924,7 +974,7 @@ func (clstr *Cluster) buildMetricsSnapshot(forExport bool) *MetricsSnapshot {
 	}
 
 	snap := &MetricsSnapshot{
-		Timestamp:                     time.Now(),
+		Timestamp:                     time.Now().UTC(),
 		MetricsEnabled:                clstr.metricsEnabled.Load(),
 		OperationalMetricsEnabled:     clstr.operationalEnabled.Load(),
 		UsageMetricsEnabled:           clstr.usageEnabled.Load(),
@@ -969,6 +1019,9 @@ func (clstr *Cluster) buildMetricsSnapshot(forExport bool) *MetricsSnapshot {
 			ShapeQuery: int64(clstr.usageShapeQuery.Get()),
 			FilterAEL:  int64(clstr.usageFilterAEL.Get()),
 			FilterExp:  int64(clstr.usageFilterExp.Get()),
+
+			ObjectMappingRead:  int64(clstr.usageObjMapRead.Get()),
+			ObjectMappingWrite: int64(clstr.usageObjMapWrite.Get()),
 		}
 	}
 	return snap

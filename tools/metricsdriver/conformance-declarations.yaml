@@ -1,0 +1,7 @@
+# The Go client's declarations for the Metrics v3 conformance rows
+# (aerospike-client-conformance, metrics/README.md). Passed to rows.py with
+# --declarations.
+metrics/collection/missing-key.yaml:
+  missing-key-get-counted-as-success:
+    result: unsupported
+    reason: Get returns ErrKeyNotFound for a missing key, so it is counted as an error (Tech Spec §2.3, Decision 39)

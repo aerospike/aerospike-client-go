@@ -75,6 +75,7 @@ func (cmd *batchCommandExists) parseRecordResults(ifc command, receiveSize int) 
 	//Parse each message response and add it to the result array
 	cmd.dataOffset = 0
 	for cmd.dataOffset < receiveSize {
+		rowStart := cmd.dataOffset
 		if err := cmd.readBytes(int(_MSG_REMAINING_HEADER_SIZE)); err != nil {
 			return false, err
 		}
@@ -133,6 +134,8 @@ func (cmd *batchCommandExists) parseRecordResults(ifc command, receiveSize int) 
 
 		// only set the results to true; as a result, no synchronization is needed
 		cmd.existsArray[batchIndex] = resultCode == 0
+
+		cmd.recordRowIn(cmd.keys[batchIndex].namespace, rowStart)
 	}
 	return true, nil
 }

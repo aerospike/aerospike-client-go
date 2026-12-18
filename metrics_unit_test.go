@@ -418,8 +418,8 @@ func TestCoerceExportIntervalAndExporterToken(t *testing.T) {
 	if _, ok := coerceExportInterval("nope"); ok {
 		t.Fatal("invalid duration must fail")
 	}
-	if normalizeExporterToken("") != MetricsExporterFile {
-		t.Fatal("empty → FILE")
+	if normalizeExporterToken("") != metricsExporterOmitted {
+		t.Fatal("empty → omitted")
 	}
 	if normalizeExporterToken("learn_metrics_file") != MetricsExporterFile {
 		t.Fatal("alias → FILE")

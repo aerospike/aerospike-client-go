@@ -627,7 +627,9 @@ func (dc *DynConfig) generateDynamicBatchPolicy() *BatchPolicy {
 func (dc *DynConfig) generateDynamicMetricsPolicy() *MetricsPolicy {
 	policy := DefaultMetricsPolicy()
 	policy.OperationalEnabled = false
-	policy.Exporter = MetricsExporterNone
+	// metrics.exporter omitted: registered exporters plus the file writer when
+	// report_dir is set (explicit NONE emits nothing).
+	policy.Exporter = metricsExporterOmitted
 
 	policy = policy.mapDynamic(dc)
 

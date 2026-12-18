@@ -44,8 +44,8 @@ func TestDefaultMetricsPolicySamplerAndHistogram(t *testing.T) {
 	if !p.OperationalEnabled || p.UsageEnabled {
 		t.Fatalf("legacy EnableMetrics mapping: operational on, usage off")
 	}
-	if p.Exporter != MetricsExporterFile {
-		t.Fatalf("expected FILE exporter token, got %q", p.Exporter)
+	if p.Exporter != metricsExporterOmitted {
+		t.Fatalf("expected the exporter token omitted, got %q", p.Exporter)
 	}
 	// report_dir alone does not enable collection; empty report_dir installs no file writer
 	if p.fileExporterRequested() {
@@ -312,6 +312,7 @@ func TestFileMetricsExporterAppendsUsageFeatureOnClusterLine(t *testing.T) {
 			Blocking: 3, Deferred: 2, Background: 1,
 			ShapePoint: 4, ShapeBatch: 5, ShapeQuery: 6,
 			FilterAEL: 7, FilterExp: 8,
+			ObjectMappingRead: 9, ObjectMappingWrite: 10,
 		},
 		LatencyColumns: 7,
 		LatencyShift:   1,
@@ -328,11 +329,11 @@ func TestFileMetricsExporterAppendsUsageFeatureOnClusterLine(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(body)
-	if !strings.Contains(s, "feature[blocking,deferred,background,shape_point,shape_batch,shape_query,filter_ael,filter_exp]") {
+	if !strings.Contains(s, "feature[blocking,deferred,background,shape_point,shape_batch,shape_query,filter_ael,filter_exp,object_mapping_read,object_mapping_write]") {
 		t.Fatalf("header should document feature segment, got:\n%s", s)
 	}
 	// Usage values sit in the cluster[...] feature[] slot (before node[]).
-	if !strings.Contains(s, ",[3,2,1,4,5,6,7,8],[") {
+	if !strings.Contains(s, ",[3,2,1,4,5,6,7,8,9,10],[") {
 		t.Fatalf("expected usage feature values in cluster line, got:\n%s", s)
 	}
 }
@@ -625,8 +626,8 @@ func TestRecordUsageIncrementsFeatureAPI(t *testing.T) {
 	clstr := newTestCluster()
 	clstr.metricsEnabled.Store(true)
 	clstr.usageEnabled.Store(true)
-	clstr.recordUsage(ttGet, false, nil)
-	clstr.recordUsage(ttBatchRead, false, nil)
+	clstr.recordUsage(ttGet, false, nil, objectMappingNone)
+	clstr.recordUsage(ttBatchRead, false, nil, objectMappingNone)
 
 	snap := clstr.buildMetricsSnapshot(false)
 	if snap.Usage == nil {
