@@ -50,6 +50,14 @@ const (
 	// SIndexAdmin allows to manage indices.
 	SIndexAdmin privilegeCode = "sindex-admin"
 
+	// BackupAdmin allows to run server-integrated backups. Global scope only.
+	// Requires server version >= 8.2.1 with the backup-restore feature enabled.
+	BackupAdmin privilegeCode = "backup-admin"
+
+	// RestoreAdmin allows to run server-integrated restores. Global scope only.
+	// Requires server version >= 8.2.1 with the backup-restore feature enabled.
+	RestoreAdmin privilegeCode = "restore-admin"
+
 	// ReadWriteUDF allows read, write and UDF transactions with the database.
 	ReadWriteUDF privilegeCode = "read-write-udf"
 
