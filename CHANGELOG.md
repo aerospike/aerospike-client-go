@@ -2,9 +2,6 @@
 
 ## Unreleased
 
-- New Features
-  - [CLIENT-6003] Added the `BackupAdmin` (`backup-admin`, code 5) and `RestoreAdmin` (`restore-admin`, code 6) global privileges from server 8.2.1. `QueryRole` and `QueryRoles` no longer fail with `INVALID_PRIVILEGE` when a role holds either one, and both can be used in `CreateRole`, `GrantPrivileges` and `RevokePrivileges`.
-
 - Fixes
   - [CLIENT-5947] In FIPS 140-3 mode (`crypto/fips140.Enabled()`), the client no longer runs bcrypt, which is not FIPS-approved. `AuthModeInternal` with credentials is refused at client creation, `AuthModeExternal` logins send only the clear password over TLS, and `AuthModePKI` logins send no credentials. `CreateUser` and `ChangePassword` return an error instead of hashing. `CreatePKIUser` now sends the server's fixed no-password marker instead of hashing it, in every mode. Behavior outside FIPS mode is unchanged.
   - [CLIENT-5948] `AuthModeExternal` logins send only the user and the clear password in every mode, no longer the unused bcrypt credential, and neither `AuthModeExternal` nor `AuthModePKI` logins run bcrypt.
