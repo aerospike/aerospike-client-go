@@ -177,6 +177,9 @@ var _ = gg.Describe("Pooled connections cut while idle", func() {
 	}
 
 	gg.BeforeEach(func() {
+		if *UseServicesAlternate {
+			gg.Skip("the proxy is bypassed when nodes are reached at their alternate addresses")
+		}
 		seed := dbHosts[0]
 		proxy = newCuttingProxy(net.JoinHostPort(seed.Name, strconv.Itoa(seed.Port)))
 
@@ -216,6 +219,9 @@ var _ = gg.Describe("Pooled connections cut while idle", func() {
 	})
 
 	gg.AfterEach(func() {
+		if *UseServicesAlternate {
+			return
+		}
 		pclient.Close()
 		proxy.close()
 		_, _ = client.Delete(nil, key)

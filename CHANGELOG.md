@@ -5,9 +5,36 @@
 - New Features
   - [CLIENT-5630] Metrics v3 (hybrid track): native `Export` / snake_case `header(4)` file writer (live `recover_queue_size` TimeoutDelay salvage gauge; no async `delay_queue_timeout_count`; shared latency histograms use atomics), with legacy `EnableMetrics(nil)` / `DefaultMetricsPolicy` still mapping to master + operational ON (YAML v3 `metrics.enabled` without `extended.operational` leaves operational off; legacy `metrics.enable` keeps it on). Sampler (`range`/`threshold`), on-demand `MetricsSnapshot()`, and periodic export on a dedicated metrics thread. YAML `metrics.exporter` is `NONE` | `FILE` | `CUSTOM` (`NONE` collects without `Export`; `FILE` installs the metrics file writer when `report_dir` is set; `CUSTOM` drives `AddExporter`). File writer includes cluster `latency[]`, usage `feature[]`, client/server timeout and error splits, validation counters, and node `conn_latency`. `export_interval` accepts durations with units (e.g. `30s`); `report_size_limit` accepts size strings (e.g. `10mb`). After 3 consecutive `Export` failures an exporter is suspended and probed every 10th `export_interval`; custom/network `Export` is bounded to 10s (file writer unbounded). `nodes_departed` is a capped set (256) included on on-demand and periodic snapshots; drained per exporter after that exporter's successful periodic `Export` (only keys present in that snapshot). Namespace `""` is the unknown-ns rollup. Namespace error/timeout split counters increment on each failed attempt (including intermediate retries that later succeed). `nodes_departed` omits nodes that departed and rejoined before the snapshot is built. Usage `feature.api.*` plus `feature.shape.*` / `feature.filter.ael|exp` (no object-mapping) count public data-plane APIs only. Dual latency scopes: `cluster.latency.{read,write,batch,query}` for successful whole public calls; `namespace.latency.*` for a successful node RPC/sub-batch (timer resets when the attempt node changes); `node.latency.conn` for successful opens. Batch / query / scan / `QueryExecute` / `ExecuteUDF` coordinators own one `command.count` / cluster latency sample; children record namespace latency only. Pool exhausted is not classified as a client timeout; `node.connections.pool.exhausted`, close-reason SHOULD counters (`error`/`idle`/`pool_shrink`/`node_removed` per connection), and `node.error_rate` are on the snapshot. Tier 0 connection lifecycle + close-reason + enable-scoped operational/usage counters gate on `metrics.enabled` and reset on the off→on enable edge. `MetricsSnapshot` uses snake_case JSON tags. OpenTelemetry remains a separate package. Dynamic config schema `1.2.0`; live dynconfig re-applies only when the mapped policy changes; API `EnableMetrics`/`DisableMetrics` warn and no-op when a YAML metrics block owns lifecycle. Per-node `connection.*.failure` vs cluster `validation.*.failure`; `open.failure` rolls up TLS/auth. `cluster.nodes.invalid` increments on failed peer/seed validation.
 
-- Bug Fixes
-  - Dynconfig no longer wiped ClientPolicy credentials on static hydrate (`generateStaticClientPolicy` now copies the live policy).
+- Fixes
   - `Connection.updateDeadline` no longer extends a sub-millisecond remaining TotalTimeout past the absolute deadline.
+  - [CLIENT-5947] In FIPS 140-3 mode (`crypto/fips140.Enabled()`), the client no longer runs bcrypt, which is not FIPS-approved. `AuthModeInternal` with credentials is refused at client creation, `AuthModeExternal` logins send only the clear password over TLS, and `AuthModePKI` logins send no credentials. `CreateUser` and `ChangePassword` return an error instead of hashing. `CreatePKIUser` now sends the server's fixed no-password marker instead of hashing it, in every mode. Behavior outside FIPS mode is unchanged.
+  - [CLIENT-5948] `AuthModeExternal` logins send only the user and the clear password in every mode, no longer the unused bcrypt credential, and neither `AuthModeExternal` nor `AuthModePKI` logins run bcrypt.
+
+- Improvements
+  - [CLIENT-5947] The FIPS CI job now builds against the certified Go Cryptographic Module (`GOFIPS140=v1.0.0`) and runs a real PKI login against a TLS- and security-enabled Enterprise server.
+
+## November 30 2026: v8.10.0
+
+- Fixes
+  - [CLIENT-6025] Fixed where batch writes marked records as in doubt when nothing was written.
+  - [CLIENT-6017] Fixed where object Query/Scan hung when a second error was sent on the Errors() channel.
+  - [CLIENT-6016] Fixed where object Query/Scan APIs dropped the executor's final error (max retries or timeout) and returned partial results with no error.
+  - [CLIENT-6015] Fixed where Query reported errors from retried attempts even when a later retry completed every partition.
+  - [CLIENT-6010] Fixed where a panic during command encoding leaked a pooled connection.
+  - [CLIENT-6007] Fixed where a query returned a bogus empty record and stalled until SocketTimeout on a PARTITION_UNAVAILABLE reply without PARTITION_DONE.
+  - [CLIENT-5896] Fixed where connections the server closed or reset while pooled were handed to commands and used up retries.
+  - [CLIENT-5872] Fixed where BatchGetComplex ignored a row's BatchReadPolicy when the row was the only one sent to its node.
+  - [CLIENT-5863] Fixed where uint64 values and unencodable bin values panicked in Put, NewBin, keys, filters and CDT ops; they now return an error.
+  - [CLIENT-5833] Fixed where the circuit breaker never tripped because validateErrorCount() reset the node error count on every command.
+  - [CLIENT-5774] Fixed where NewClientWithPolicyAndHost leaked node connections when the initial cluster tend timed out.
+  - [CLIENT-5768] Fixed where a hung socket close stalled cluster tend and the connection pool.
+  - [CLIENT-5762] Fixed where Client.Stats() error, retry and recovered-connection counters stayed at 0 when metrics were disabled.
+  - [CLIENT-5703] Reject invalid selectByPath / modifyByPath flags on the expression path.
+  - [CLIENT-5587] Fixed where salvageConn corrupted a pooled connection, causing silent wrong reads.
+  - [CLIENT-5514] Fixed where a connection buffer was returned to the shared pool while still in use when UseCompression was enabled.
+
+- Improvements
+  - [CLIENT-5591] Added FIPS validation to the CI build.
 
 ## September 21 2026: v8.9.0
 

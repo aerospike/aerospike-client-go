@@ -29,13 +29,26 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 	}
 	metricsOn, sampled, callStart := clnt.beginPartitionCallMetrics(ttQuery, filter)
 	var terminalErr Error
+	var merger *topKMerger
+
+	if statement.hasTopK() {
+		merger = newTopKMerger(statement)
+	}
 
 	// for exponential backoff
 	interval := policy.SleepBetweenRetries
 
 	var errs Error
+	// retriedErrs holds the Top-K errors of every round, reported only if
+	// the query gives up.
+	var retriedErrs Error
 	for {
 		list, err := tracker.assignPartitionsToNodes(clnt.Cluster(), statement.Namespace)
+		if err == nil {
+			// A node can lose Top-K support while the query runs, so each
+			// round checks again instead of sending Top-K to that node.
+			err = statement.validateTopKCluster(clnt.cluster)
+		}
 		if err != nil {
 			errs = chainErrors(err, errs)
 			recordset.sendError(errs)
@@ -57,9 +70,14 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 				if metricsOn {
 					cmd.setMetricsChild(sampled)
 				}
+				cmd.sendTopK = statement.hasOrderBy()
+				cmd.topKMerger = merger
 				weg.execute(cmd)
 			}
 			errs = chainErrors(weg.wait(), errs)
+			for _, nodePartition := range list {
+				retriedErrs = chainErrors(nodePartition.retriedErr, retriedErrs)
+			}
 		}
 
 		done, err := tracker.isClusterComplete(clnt.Cluster(), &policy.BasePolicy)
@@ -68,9 +86,15 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 			// The errors of the attempts that were retried are only reported if the
 			// query failed. Errors that can't be retried were already sent by the command.
 			if err != nil {
+				if merger != nil {
+					err = chainErrors(err, retriedErrs)
+				}
 				errs = chainErrors(err, errs)
 				tracker.partitionError()
 				recordset.sendError(errs)
+			} else if merger != nil && errs == nil {
+				// A top k missing a failed node's records is not sent.
+				sendTopKResults(recordset, merger.results())
 			}
 			terminalErr = errs
 			clnt.endPartitionCallMetrics(sampled, callStart, LatencyQuery, terminalErr)
@@ -124,4 +148,16 @@ func (clnt *Client) endPartitionCallMetrics(sampled bool, start time.Time, lt La
 		return
 	}
 	clnt.cluster.addClusterLatency(lt, time.Since(start))
+}
+
+// sendTopKResults sends the ranked records, best first, until the recordset
+// is closed.
+func sendTopKResults(recordset *Recordset, results []*Result) {
+	for _, result := range results {
+		select {
+		case recordset.records <- result:
+		case <-recordset.cancelled:
+			return
+		}
+	}
 }

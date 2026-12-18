@@ -278,6 +278,51 @@ var _ = gg.Describe("Query Roles Tests", func() {
 			})
 		})
 
+		gg.Context("backup-admin and restore-admin privileges", func() {
+
+			const roleName = "test-backup-restore"
+
+			gg.AfterEach(func() {
+				client.DropRole(nil, roleName)
+				time.Sleep(time.Second)
+			})
+
+			gg.It("should create, query and grant the backup-admin and restore-admin privileges", func() {
+				expectedVersion := version.Version{Major: 8, Minor: 2, Patch: 1, Build: 0}
+				if serverVersion.IsSmaller(&expectedVersion) {
+					gg.Skip("Skipping test: Server version is < 8.2.1")
+				}
+
+				privs := []as.Privilege{
+					{Code: as.BackupAdmin},
+					{Code: as.Read, Namespace: *namespace},
+				}
+
+				err := client.CreateRole(nil, roleName, privs, []string{}, 0, 0)
+				if err != nil && err.Matches(types.INVALID_PRIVILEGE) {
+					// 8.2.1 only accepts codes 5 and 6 with --preview backup-restore.
+					gg.Skip("Server does not accept backup-admin; backup-restore preview is not enabled")
+				}
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+
+				time.Sleep(time.Second)
+
+				err = client.GrantPrivileges(nil, roleName, []as.Privilege{{Code: as.RestoreAdmin}})
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+
+				time.Sleep(time.Second)
+
+				role, err := client.QueryRole(nil, roleName)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(role.Privileges).To(gm.ConsistOf(append(privs, as.Privilege{Code: as.RestoreAdmin})))
+
+				// QueryRoles must not fail when a role holds codes 5 or 6.
+				roles, err := client.QueryRoles(nil)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(roles).ToNot(gm.BeEmpty())
+			})
+		})
+
 		gg.Context("single whitelist entry", func() {
 
 			const roleName = "test-single-wl"

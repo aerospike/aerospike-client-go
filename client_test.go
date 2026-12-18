@@ -173,6 +173,7 @@ var _ = gg.Describe("Aerospike", func() {
 			gm.Expect(err).To(gm.HaveOccurred())
 			gm.Expect(err.Matches(ast.CLUSTER_NAME_MISMATCH_ERROR)).To(gm.BeTrue())
 			gm.Expect(nclient).NotTo(gm.BeNil())
+			gg.DeferCleanup(nclient.Close)
 			gm.Expect(nclient.IsConnected()).To(gm.BeFalse())
 		})
 

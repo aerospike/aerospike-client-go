@@ -65,6 +65,16 @@ func (p *Privilege) code() int {
 	case SIndexAdmin:
 		return 4
 
+	// User can run server-integrated backups. Global scope only.
+	// Requires server version >= 8.2.1 with the backup-restore feature enabled.
+	case BackupAdmin:
+		return 5
+
+	// User can run server-integrated restores. Global scope only.
+	// Requires server version >= 8.2.1 with the backup-restore feature enabled.
+	case RestoreAdmin:
+		return 6
+
 	// User can read data only.
 	case Read:
 		return 10
@@ -132,6 +142,16 @@ func privilegeFrom(code uint8) (privilegeCode, Error) {
 	// Requires server version 6+
 	case 4:
 		return SIndexAdmin, nil
+
+	// User can run server-integrated backups. Global scope only.
+	// Requires server version >= 8.2.1 with the backup-restore feature enabled.
+	case 5:
+		return BackupAdmin, nil
+
+	// User can run server-integrated restores. Global scope only.
+	// Requires server version >= 8.2.1 with the backup-restore feature enabled.
+	case 6:
+		return RestoreAdmin, nil
 
 	// User can read data.
 	case 10:

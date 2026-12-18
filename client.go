@@ -160,7 +160,10 @@ func NewClientWithPolicyAndHost(policy *ClientPolicy, hosts ...*Host) (*Client, 
 	clientPolicy.Store(getUsableClientPolicy(policy, dynConfig))
 
 	cluster, err := NewCluster(clientPolicy, hosts)
-	if err != nil && clientPolicy.Load().FailIfNotConnected {
+	if err != nil && (clientPolicy.Load().FailIfNotConnected || cluster == nil) {
+		if dynConfig != nil {
+			dynConfig.Close()
+		}
 		logger.Logger.Debug("Failed to connect to host(s): %v; error: %s", hosts, err)
 		return nil, err
 	}
@@ -1375,6 +1378,9 @@ func (clnt *Client) QueryExecute(policy *QueryPolicy,
 	statement *Statement,
 	ops ...*Operation,
 ) (*ExecuteTask, Error) {
+	if err := statement.rejectTopK(); err != nil {
+		return nil, err
+	}
 	policy = clnt.getUsableQueryPolicy(policy)
 	writePolicy = clnt.getUsableWritePolicy(writePolicy)
 
@@ -1422,6 +1428,9 @@ func (clnt *Client) ExecuteUDF(policy *QueryPolicy,
 	functionName string,
 	functionArgs ...Value,
 ) (*ExecuteTask, Error) {
+	if err := statement.rejectTopK(); err != nil {
+		return nil, err
+	}
 	policy = clnt.getUsableQueryPolicy(policy)
 	taskId := statement.prepareTaskId()
 
@@ -1468,6 +1477,9 @@ func (clnt *Client) ExecuteUDFNode(policy *QueryPolicy,
 	functionName string,
 	functionArgs ...Value,
 ) (*ExecuteTask, Error) {
+	if err := statement.rejectTopK(); err != nil {
+		return nil, err
+	}
 	policy = clnt.getUsableQueryPolicy(policy)
 	taskId := statement.prepareTaskId()
 
@@ -1571,9 +1583,18 @@ func parseInfoErrorCode(response string) Error {
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) QueryPartitions(policy *QueryPolicy, statement *Statement, partitionFilter *PartitionFilter) (*Recordset, Error) {
 	policy = clnt.getUsableQueryPolicy(policy)
+	if err := statement.validateTopK(policy); err != nil {
+		return nil, err
+	}
 	nodes := clnt.cluster.GetNodes()
 	if len(nodes) == 0 {
 		return nil, ErrClusterIsEmpty.err()
+	}
+	if err := statement.validateTopKCluster(clnt.cluster); err != nil {
+		return nil, err
+	}
+	if statement.hasTopK() && partitionFilter != nil && partitionFilter.hasResumePoints() {
+		return nil, newError(types.PARAMETER_ERROR, "Top-K cannot use a partition filter that carries resume points from an earlier query")
 	}
 
 	var tracker *partitionTracker
@@ -1613,6 +1634,12 @@ func (clnt *Client) QueryNode(policy *QueryPolicy, node *Node, statement *Statem
 
 func (clnt *Client) queryNodePartitions(policy *QueryPolicy, node *Node, statement *Statement) (*Recordset, Error) {
 	policy = clnt.getUsableQueryPolicy(policy)
+	if err := statement.validateTopK(policy); err != nil {
+		return nil, err
+	}
+	if err := statement.validateTopKCluster(clnt.cluster); err != nil {
+		return nil, err
+	}
 	tracker := newPartitionTrackerForNode(&policy.MultiPolicy, node)
 
 	// result recordset
@@ -1969,6 +1996,10 @@ func (clnt *Client) Truncate(policy *InfoPolicy, namespace, set string, beforeLa
 func (clnt *Client) CreateUser(policy *AdminPolicy, user string, password string, roles []string) Error {
 	policy = clnt.getUsableAdminPolicy(policy)
 
+	if fipsMode {
+		return errFIPSPasswordHash()
+	}
+
 	hash, err := hashPassword(password)
 	if err != nil {
 		return err
@@ -1990,13 +2021,8 @@ func (clnt *Client) CreateUser(policy *AdminPolicy, user string, password string
 // Supported by Aerospike Server v8.1+ Enterprise.
 func (clnt *Client) CreatePKIUser(policy *AdminPolicy, user string, roles []string) Error {
 	policy = clnt.getUsableAdminPolicy(policy)
-	noPassword := "nopassword"
 	serverMinVersion, _ := internal.Parse("8.1.0.0")
-
-	hash, err := hashPassword(noPassword)
-	if err != nil {
-		return err
-	}
+	hash := []byte(noPasswordHash)
 
 	// prepare the node.tendConn
 	node, err := clnt.cluster.GetRandomNode()
@@ -2039,6 +2065,10 @@ func (clnt *Client) DropUser(policy *AdminPolicy, user string) Error {
 // ChangePassword changes a user's password. Clear-text password will be hashed using bcrypt before sending to server.
 func (clnt *Client) ChangePassword(policy *AdminPolicy, user string, password string) Error {
 	policy = clnt.getUsableAdminPolicy(policy)
+
+	if fipsMode {
+		return errFIPSPasswordHash()
+	}
 
 	hash, err := hashPassword(password)
 	if err != nil {

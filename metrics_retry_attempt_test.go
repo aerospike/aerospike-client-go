@@ -25,21 +25,21 @@ import (
 	gm "github.com/onsi/gomega"
 )
 
-// Force one failed attempt then a successful retry via holdProxy
+// Force one failed attempt then a successful retry via pausableNodeProxy
 // (same inject path as connection-salvage tests). Expects per-attempt
 // errors, one command.count, retries, and latency only on success.
 var _ = gg.Describe("Metrics multi-attempt retry", func() {
 
 	var (
 		ns      = *namespace
-		proxy   *holdProxy
+		proxy   *pausableNodeProxy
 		pclient *as.Client
 		key     *as.Key
 	)
 
 	gg.BeforeEach(func() {
 		seed := dbHosts[0]
-		proxy = newHoldProxy(net.JoinHostPort(seed.Name, strconv.Itoa(seed.Port)))
+		proxy = newPausableNodeProxy(net.JoinHostPort(seed.Name, strconv.Itoa(seed.Port)))
 
 		cp := *clientPolicy
 		cp.ConnectionQueueSize = 2
@@ -93,7 +93,7 @@ var _ = gg.Describe("Metrics multi-attempt retry", func() {
 	gg.It("records per-attempt timeout, one command.count, retry, and success latency", func() {
 		before := pclient.MetricsSnapshot()
 
-		_ = proxy.holdNext(0)
+		_ = proxy.pauseNextResponse(0)
 		pol := as.NewPolicy()
 		pol.SocketTimeout = 100 * time.Millisecond
 		pol.TotalTimeout = 5 * time.Second
@@ -102,7 +102,7 @@ var _ = gg.Describe("Metrics multi-attempt retry", func() {
 		pol.ReadModeSC = client.DefaultPolicy.ReadModeSC
 
 		rec, err := pclient.Get(pol, key)
-		proxy.releaseHeld()
+		proxy.resumeResponse()
 		gm.Expect(err).ToNot(gm.HaveOccurred())
 		gm.Expect(rec).ToNot(gm.BeNil())
 
