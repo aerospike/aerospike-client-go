@@ -666,6 +666,10 @@ func (clnt *Client) Touch(policy *WritePolicy, key *Key) Error {
 // The policy can be used to specify timeouts.
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) Exists(policy *BasePolicy, key *Key) (bool, Error) {
+	return clnt.exists(policy, key, false)
+}
+
+func (clnt *Client) exists(policy *BasePolicy, key *Key, batchSingle bool) (bool, Error) {
 	policy = clnt.getUsablePolicy(policy)
 
 	if policy.Txn != nil {
@@ -678,6 +682,7 @@ func (clnt *Client) Exists(policy *BasePolicy, key *Key) (bool, Error) {
 	if err != nil {
 		return false, err
 	}
+	command.batchSingle = batchSingle
 
 	err = command.Execute()
 	return command.Exists(), err
@@ -727,6 +732,10 @@ func (clnt *Client) BatchExists(policy *BatchPolicy, keys []*Key) ([]bool, Error
 // The policy can be used to specify timeouts.
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) Get(policy *BasePolicy, key *Key, binNames ...string) (*Record, Error) {
+	return clnt.get(policy, key, false, binNames...)
+}
+
+func (clnt *Client) get(policy *BasePolicy, key *Key, batchSingle bool, binNames ...string) (*Record, Error) {
 	policy = clnt.getUsablePolicy(policy)
 
 	if policy.Txn != nil {
@@ -739,6 +748,7 @@ func (clnt *Client) Get(policy *BasePolicy, key *Key, binNames ...string) (*Reco
 	if err != nil {
 		return nil, err
 	}
+	command.batchSingle = batchSingle
 
 	if err := command.Execute(); err != nil {
 		return nil, err
@@ -751,6 +761,10 @@ func (clnt *Client) Get(policy *BasePolicy, key *Key, binNames ...string) (*Reco
 // The policy can be used to specify timeouts.
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) GetHeader(policy *BasePolicy, key *Key) (*Record, Error) {
+	return clnt.getHeader(policy, key, false)
+}
+
+func (clnt *Client) getHeader(policy *BasePolicy, key *Key, batchSingle bool) (*Record, Error) {
 	policy = clnt.getUsablePolicy(policy)
 
 	if policy.Txn != nil {
@@ -763,6 +777,7 @@ func (clnt *Client) GetHeader(policy *BasePolicy, key *Key) (*Record, Error) {
 	if err != nil {
 		return nil, err
 	}
+	command.batchSingle = batchSingle
 
 	if err := command.Execute(); err != nil {
 		return nil, err
@@ -1037,6 +1052,10 @@ func (clnt *Client) BatchExecute(policy *BatchPolicy, udfPolicy *BatchUDFPolicy,
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) Operate(policy *WritePolicy, key *Key, operations ...*Operation) (*Record, Error) {
 	// TODO: Remove this method in the next major release.
+	return clnt.operate(policy, key, false, operations...)
+}
+
+func (clnt *Client) operate(policy *WritePolicy, key *Key, batchSingle bool, operations ...*Operation) (*Record, Error) {
 	policy = clnt.getUsableWritePolicy(policy)
 	args, err := newOperateArgs(clnt.cluster, policy, key, operations)
 	if err != nil {
@@ -1056,6 +1075,7 @@ func (clnt *Client) Operate(policy *WritePolicy, key *Key, operations ...*Operat
 		if err != nil {
 			return nil, err
 		}
+		command.batchSingle = batchSingle
 
 		if err := command.Execute(); err != nil {
 			return nil, err
@@ -1072,6 +1092,7 @@ func (clnt *Client) Operate(policy *WritePolicy, key *Key, operations ...*Operat
 		if err != nil {
 			return nil, err
 		}
+		command.batchSingle = batchSingle
 
 		if err := command.Execute(); err != nil {
 			return nil, err
@@ -1320,7 +1341,7 @@ func (clnt *Client) ListUDF(policy *BasePolicy) ([]*UDF, Error) {
 // This method is only supported by Aerospike 3+ servers.
 // If the policy is nil, the default relevant policy will be used.
 func (clnt *Client) Execute(policy *WritePolicy, key *Key, packageName string, functionName string, args ...Value) (any, Error) {
-	record, err := clnt.execute(policy, key, packageName, functionName, args...)
+	record, err := clnt.execute(policy, key, false, packageName, functionName, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1340,7 +1361,7 @@ func (clnt *Client) Execute(policy *WritePolicy, key *Key, packageName string, f
 	return nil, ErrUDFBadResponse.err()
 }
 
-func (clnt *Client) execute(policy *WritePolicy, key *Key, packageName string, functionName string, args ...Value) (*Record, Error) {
+func (clnt *Client) execute(policy *WritePolicy, key *Key, batchSingle bool, packageName string, functionName string, args ...Value) (*Record, Error) {
 	policy = clnt.getUsableWritePolicy(policy)
 
 	if policy.Txn != nil {
@@ -1353,6 +1374,7 @@ func (clnt *Client) execute(policy *WritePolicy, key *Key, packageName string, f
 	if err != nil {
 		return nil, err
 	}
+	command.batchSingle = batchSingle
 
 	if err := command.Execute(); err != nil {
 		return nil, err

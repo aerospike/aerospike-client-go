@@ -92,7 +92,7 @@ func (cmd *batchIndexCommandGet) executeSingle(client *Client) Error {
 			writePolicy.ReadModeSC = rowPolicy.ReadModeSC
 			writePolicy.ReadTouchTTLPercent = rowPolicy.ReadTouchTTLPercent
 		}
-		res, err := client.Operate(writePolicy, br.Key, ops...)
+		res, err := client.operate(writePolicy, br.Key, true, ops...)
 		br.setRecord(res)
 		if err != nil {
 			br.setRawError(err)
