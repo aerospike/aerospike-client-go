@@ -155,7 +155,7 @@ func (cmd *batchSingleTxnVerifyCommand) parseResult(ifc command, conn *Connectio
 		cmd.record.ResultCode = types.OK
 	} else {
 		err := newError(resultCode)
-		return err.setInDoubt(cmd.isRead(), cmd.commandSentCounter)
+		return err.setInDoubt(cmd.isRead(), cmd.inDoubtCounter())
 	}
 
 	return nil

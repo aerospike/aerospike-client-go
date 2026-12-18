@@ -258,6 +258,8 @@ type baseCommand struct {
 
 	commandSentCounter int
 	commandWasSent     bool
+	// attempts that never reached the server; they count toward retries, not in-doubt
+	attemptsNotSent int
 
 	receiveSize int64
 }
@@ -3862,6 +3864,10 @@ func (cmd *baseCommand) compressedSize() int {
 	return int(size)
 }
 
+func (cmd *baseCommand) inDoubtCounter() int {
+	return cmd.commandSentCounter - cmd.attemptsNotSent
+}
+
 func (cmd *baseCommand) batchInDoubt(isWrite bool, commandSentCounter int) bool {
 	return isWrite && commandSentCounter > 1
 }
@@ -3919,7 +3925,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 				cmd.node.cluster.maxRetriesExceededCount.GetAndIncrement()
 			}
 			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
-			return chainErrors(ErrMaxRetriesExceeded.err(), errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.commandSentCounter).setNode(cmd.node)
+			return chainErrors(ErrMaxRetriesExceeded.err(), errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.inDoubtCounter()-1).setNode(cmd.node)
 		}
 
 		// Sleep before trying again, after the first iteration
@@ -3949,14 +3955,15 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 							// Batch was retried in separate subcommands. Complete this command.
 							applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
 							if err != nil {
-								return chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+								return chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 							}
 							return nil
 						}
 
 						// chain the errors and retry
 						if err != nil {
-							errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+							cmd.attemptsNotSent++
+							errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 							continue
 						}
 					}
@@ -3977,10 +3984,11 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		cmd.node, err = ifc.getNode(ifc)
 		if cmd.node == nil || !cmd.node.IsActive() || err != nil {
 			isClientTimeout = false
+			cmd.attemptsNotSent++
 
 			// chain the errors
 			if err != nil {
-				errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+				errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 			}
 
 			// Node is currently inactive. Retry.
@@ -3992,11 +4000,12 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		// check if node has encountered too many errors
 		if err = cmd.node.validateErrorCount(); err != nil {
 			isClientTimeout = false
+			cmd.attemptsNotSent++
 
 			applyTransactionErrorMetrics(cmd.node)
 
 			// chain the errors
-			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 
 			// Max error rate achieved, try again per policy
 			continue
@@ -4013,9 +4022,13 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 		if err != nil {
 			isClientTimeout = false
+			poolErr := errors.Is(err, ErrConnectionPoolEmpty) || errors.Is(err, ErrConnectionPoolExhausted)
+			if !poolErr {
+				cmd.attemptsNotSent++
+			}
 
 			// chain the errors
-			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 
 			applyTransactionErrorMetrics(cmd.node)
 
@@ -4024,7 +4037,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 				break
 			}
 
-			if errors.Is(err, ErrConnectionPoolEmpty) || errors.Is(err, ErrConnectionPoolExhausted) {
+			if poolErr {
 				if errors.Is(err, ErrConnectionPoolExhausted) || (errors.Is(err, ErrConnectionPoolEmpty) && loopCount == 1) {
 					isClientTimeout = true
 				}
@@ -4046,7 +4059,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			applyTransactionErrorMetrics(cmd.node)
 
 			// chain the errors; nothing was sent on this attempt, so only earlier attempts can leave it in doubt
-			err = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter-1)
+			err = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter()-1)
 
 			// All runtime exceptions are considered fatal. Do not retry.
 			// Close socket to flush out possible garbage. Do not put back in pool.
@@ -4070,7 +4083,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			// now that the deadline has been set in the buffer, compress the contents
 			if err = cmd.compress(); err != nil {
 				applyTransactionErrorMetrics(cmd.node)
-				return chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+				return chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 			}
 		}
 
@@ -4090,7 +4103,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			applyTransactionErrorMetrics(cmd.node)
 
 			// chain the errors
-			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 
 			isClientTimeout = false
 			// try to salvage the connection
@@ -4123,8 +4136,19 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		if err != nil {
 			applyTransactionErrorMetrics(cmd.node)
 
+			// the server refused the connection without reading the command
+			if !cmd.oneShot && cmd.conn.rejectedBeforeFirstResponse {
+				cmd.attemptsNotSent++
+				errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
+				isClientTimeout = false
+				cmd.conn.Close()
+				cmd.conn = nil
+				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
+				continue
+			}
+
 			// chain the errors
-			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 
 			if deviceOverloadError(err) {
 				cmd.node.incrErrorCount()
@@ -4165,7 +4189,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			}
 
 			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
-			return errChain.setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			return errChain.setInDoubt(ifc.isRead(), cmd.inDoubtCounter())
 		}
 
 		applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
@@ -4196,7 +4220,12 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 	if cmd.node != nil && cmd.node.cluster != nil {
 		cmd.node.cluster.totalTimeoutExceededCount.GetAndIncrement()
 	}
-	errChain = chainErrors(ErrTimeout.err(), errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+	// the last iteration sent nothing; a timeout before the first attempt reports as before
+	inDoubtCounter := cmd.commandSentCounter
+	if loopCount > 1 {
+		inDoubtCounter = cmd.inDoubtCounter() - 1
+	}
+	errChain = chainErrors(ErrTimeout.err(), errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), inDoubtCounter)
 	return errChain
 }
 

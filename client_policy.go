@@ -221,8 +221,19 @@ type ClientPolicy struct {
 	RackIds []int // nil
 
 	// TlsConfig specifies TLS secure connection policy for TLS enabled servers.
-	// For better performance, we suggest preferring the server-side ciphers by
-	// setting PreferServerCipherSuites = true.
+	// The client uses a clone of this config for each connection and does not
+	// change its MinVersion, MaxVersion or CipherSuites. With Go's defaults,
+	// TLS 1.2 and TLS 1.3 are both offered and each connection negotiates the
+	// newest version the server allows, so the client still connects to
+	// servers that only allow TLS 1.2. A client limited to a version the server
+	// does not allow fails with a TLS protocol error. To require TLS 1.3:
+	//
+	//	TlsConfig: &tls.Config{MinVersion: tls.VersionTLS13}
+	//
+	// When the client presents a certificate over TLS 1.3 without a login, each
+	// new connection is confirmed with one info request before a command uses
+	// it, so a certificate the server refuses fails the connection and leaves
+	// no write in doubt.
 	TlsConfig *tls.Config //= nil
 
 	// IgnoreOtherSubnetAliases helps to ignore aliases that are outside main subnet
