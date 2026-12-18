@@ -1,4 +1,4 @@
-// Copyright 2014-2022 Aerospike, Inc.
+// Copyright 2014-2026 Aerospike, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -118,6 +118,7 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 	//Parse each message response and add it to the result array
 	cmd.dataOffset = 0
 	for cmd.dataOffset < receiveSize {
+		rowStart := cmd.dataOffset
 		if err := cmd.readBytes(int(_MSG_REMAINING_HEADER_SIZE)); err != nil {
 			return false, err
 		}
@@ -149,7 +150,7 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 		}
 
 		// Aggregate metrics
-		metricsEnabled := cmd.node.cluster.metricsEnabled.Load()
+		metricsEnabled := cmd.commandPathMetrics()
 		if metricsEnabled {
 			cmd.node.stats.updateOrInsert(cmd.getNamespace(), cmd.getNamespaces(), cmd.commandType(), resultCode)
 		}
@@ -189,6 +190,8 @@ func (cmd *batchCommandGet) parseRecordResults(ifc command, receiveSize int) (bo
 				}
 			}
 		}
+
+		cmd.recordRowIn(cmd.rowNamespace(batchIndex), rowStart)
 	}
 	return true, nil
 }
@@ -276,7 +279,11 @@ func (cmd *batchCommandGet) executeSingle(client *Client) Error {
 }
 
 func (cmd *batchCommandGet) Execute() Error {
-	if cmd.objects == nil && len(cmd.batch.offsets) == 1 {
+	// One-key fast path uses point Get/Operate. When this sub-batch is a metrics
+	// child of batchExecute, nested point commands would double-count
+	// command.count / cluster.latency / feature.* and record namespace latency as
+	// read instead of batch — keep the wire batch path for correct attribution.
+	if cmd.objects == nil && len(cmd.batch.offsets) == 1 && !cmd.metricsParentCall {
 		return cmd.executeSingle(cmd.client)
 	}
 	return cmd.execute(cmd)
@@ -284,6 +291,14 @@ func (cmd *batchCommandGet) Execute() Error {
 
 func (cmd *batchCommandGet) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {
 	return newBatchNodeListKeys(cluster, cmd.policy, cmd.keys, nil, cmd.sequenceAP, cmd.sequenceSC, cmd.batch, false)
+}
+
+// rowNamespace is the namespace of the row at batch index i.
+func (cmd *batchCommandGet) rowNamespace(i int) string {
+	if cmd.indexRecords != nil {
+		return cmd.indexRecords[i].Key.namespace
+	}
+	return cmd.keys[i].namespace
 }
 
 func (cmd *batchCommandGet) getNamespaces() iter.Seq2[string, uint64] {
@@ -295,8 +310,8 @@ func (cmd *batchCommandGet) getNamespace() *string {
 }
 
 func (cmd *batchCommandGet) nsIter(yield func(string, uint64) bool) {
-	for _, key := range cmd.keys {
-		if !yield(key.namespace, 1) {
+	for _, offset := range cmd.batch.offsets {
+		if !yield(cmd.keys[offset].namespace, 1) {
 			return
 		}
 	}

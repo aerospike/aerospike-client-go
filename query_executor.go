@@ -21,6 +21,14 @@ import (
 func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTracker, statement *Statement, recordset *Recordset) {
 	defer recordset.signalEnd()
 
+	// One sampler / usage / command.count decision for the whole public Query
+	// (including partition rounds and per-node RPCs).
+	var filter *Expression
+	if policy != nil {
+		filter = policy.FilterExpression
+	}
+	metricsOn, sampled, callStart := clnt.beginPartitionCallMetrics(ttQuery, filter)
+	var terminalErr Error
 	var merger *topKMerger
 
 	if statement.hasTopK() {
@@ -45,6 +53,8 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 			errs = chainErrors(err, errs)
 			recordset.sendError(errs)
 			tracker.partitionError()
+			terminalErr = errs
+			clnt.endPartitionCallMetrics(sampled, callStart, LatencyQuery, terminalErr)
 			return
 		}
 
@@ -57,6 +67,9 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 			weg := newWeightedErrGroup(maxConcurrentNodes)
 			for _, nodePartition := range list {
 				cmd := newQueryPartitionCommand(policy, tracker, nodePartition, statement, recordset)
+				if metricsOn {
+					cmd.setMetricsChild(sampled)
+				}
 				cmd.sendTopK = statement.hasOrderBy()
 				cmd.topKMerger = merger
 				weg.execute(cmd)
@@ -83,6 +96,8 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 				// A top k missing a failed node's records is not sent.
 				sendTopKResults(recordset, merger.results())
 			}
+			terminalErr = errs
+			clnt.endPartitionCallMetrics(sampled, callStart, LatencyQuery, terminalErr)
 			return
 		}
 
@@ -98,6 +113,47 @@ func (clnt *Client) queryPartitions(policy *QueryPolicy, tracker *partitionTrack
 		recordset.resetTaskID()
 	}
 
+}
+
+// beginPartitionCallMetrics records usage/command.count once for a query/scan
+// fan-out. Node partition commands must call setMetricsChild with the returned
+// sampled flag.
+func (clnt *Client) beginPartitionCallMetrics(ct commandType, filter *Expression) (metricsOn, sampled bool, start time.Time) {
+	return clnt.beginCallMetrics(ct, false, filter, objectMappingNone)
+}
+
+// beginPartitionObjectCallMetrics is beginPartitionCallMetrics for the
+// QueryObjects / ScanAllObjects family (feature.object_mapping.read).
+func (clnt *Client) beginPartitionObjectCallMetrics(ct commandType, filter *Expression) (metricsOn, sampled bool, start time.Time) {
+	return clnt.beginCallMetrics(ct, false, filter, objectMappingRead)
+}
+
+// beginBackgroundCallMetrics is for QueryExecute / ExecuteUDF fan-out: one
+// feature.api.background + command.count / cluster.latency.query for the whole
+// user call; per-node serverCommands are metrics children.
+func (clnt *Client) beginBackgroundCallMetrics(ct commandType, filter *Expression) (metricsOn, sampled bool, start time.Time) {
+	return clnt.beginCallMetrics(ct, true, filter, objectMappingNone)
+}
+
+func (clnt *Client) beginCallMetrics(ct commandType, background bool, filter *Expression, om objectMappingUsage) (metricsOn, sampled bool, start time.Time) {
+	start = time.Now()
+	if clnt == nil || clnt.cluster == nil || !clnt.cluster.metricsEnabled.Load() {
+		return false, false, start
+	}
+	clnt.cluster.recordUsage(ct, background, filter, om)
+	sampled = clnt.cluster.decideOperationalSample()
+	if sampled {
+		clnt.cluster.recordCommandCount()
+	}
+	return true, sampled, start
+}
+
+// endPartitionCallMetrics records cluster.latency.{query} on whole-call success.
+func (clnt *Client) endPartitionCallMetrics(sampled bool, start time.Time, lt LatencyType, err Error) {
+	if !sampled || err != nil || clnt == nil || clnt.cluster == nil {
+		return
+	}
+	clnt.cluster.addClusterLatency(lt, time.Since(start))
 }
 
 // sendTopKResults sends the ranked records, best first, until the recordset

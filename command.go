@@ -260,6 +260,40 @@ type baseCommand struct {
 	commandWasSent     bool
 
 	receiveSize int64
+
+	// cluster is set at command construction when known (single-key path).
+	// Used for cheap metrics gating without calling getNode on the hot path.
+	cluster *Cluster
+
+	// metricsSampled is the one sampler decision for this user API call / sub-batch RPC.
+	// Drawn once before the retry loop when metrics are enabled.
+	metricsSampled    bool
+	metricsSampledSet bool
+	// attemptFailures counts the failed attempts recordAttemptFailure has
+	// recorded for this command.
+	attemptFailures int
+	usageBackground bool
+	// usageObjectMapping marks a GetObject / PutObject call for feature.object_mapping.*.
+	usageObjectMapping objectMappingUsage
+	// usageSkip suppresses feature.api.* for non data-plane commands (txn commit/abort
+	// internals). Connect/info/admin/UDF-register/index/truncate never reach executeAt.
+	usageSkip bool
+	// metricsParentCall means a coordinator (e.g. batchExecute / queryPartitions)
+	// already owns command.count / cluster.latency / feature.* for this user API
+	// call. This command still records namespace-scoped RPC latency when sampled.
+	metricsParentCall bool
+	// rpcStart is the start of this logical RPC / sub-batch.
+	// Set once before the first wire attempt; includes this command's own retries.
+	// Namespace latency uses this; cluster latency uses call-entry transStart.
+	rpcStart time.Time
+	// attemptBytes{In,Out} accumulate on the current attempt and are committed to
+	// namespace.bytes_* only on RPC success.
+	attemptBytesOut int64
+	attemptBytesIn  int64
+	// splitRows is set on a sampled multi-key command, whose encoder and
+	// parser then record each row's bytes in nsBytes.
+	splitRows bool
+	nsBytes   nsByteSplit
 }
 
 //--------------------------------------------------
@@ -1259,6 +1293,7 @@ func (cmd *baseCommand) setBatchOperateIfcOffsets(
 	prev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		cmd.WriteUint32(uint32(index))
 
@@ -1336,6 +1371,10 @@ func (cmd *baseCommand) setBatchOperateIfcOffsets(
 			prev = record
 			verPrev = ver
 		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(record.key().namespace, cmd.dataOffset-rowStart)
+		}
 	}
 
 	cmd.WriteUint32At(uint32(cmd.dataOffset)-uint32(_MSG_TOTAL_HEADER_SIZE)-4, fieldSizeOffset)
@@ -1343,7 +1382,6 @@ func (cmd *baseCommand) setBatchOperateIfcOffsets(
 	cmd.markCompressed(policy)
 
 	return attr, nil
-
 }
 
 func (cmd *baseCommand) setBatchOperateRead(
@@ -1459,6 +1497,7 @@ func (cmd *baseCommand) setBatchOperateReadOffsets(
 	prev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		cmd.WriteUint32(uint32(index))
 
@@ -1500,6 +1539,10 @@ func (cmd *baseCommand) setBatchOperateReadOffsets(
 			prev = record
 			verPrev = ver
 		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(record.Key.namespace, cmd.dataOffset-rowStart)
+		}
 	}
 
 	cmd.WriteUint32At(uint32(cmd.dataOffset)-uint32(_MSG_TOTAL_HEADER_SIZE)-4, fieldSizeOffset)
@@ -1507,7 +1550,6 @@ func (cmd *baseCommand) setBatchOperateReadOffsets(
 	cmd.markCompressed(policy)
 
 	return attr, nil
-
 }
 
 func (cmd *baseCommand) setBatchOperate(
@@ -1650,6 +1692,7 @@ func (cmd *baseCommand) setBatchOperateOffsets(
 	keyPrev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		var ver *uint64
 		if len(versions) > 0 {
@@ -1685,6 +1728,10 @@ func (cmd *baseCommand) setBatchOperateOffsets(
 
 			keyPrev = key
 			verPrev = ver
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -1825,6 +1872,7 @@ func (cmd *baseCommand) setBatchUDFOffsets(
 	keyPrev = nil
 	verPrev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets.get(i)
 		cmd.WriteUint32(uint32(index))
 
@@ -1852,6 +1900,10 @@ func (cmd *baseCommand) setBatchUDFOffsets(
 			}
 			keyPrev = key
 			verPrev = ver
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -2114,6 +2166,7 @@ func (cmd *baseCommand) setBatchRead(policy *BatchPolicy, keys []*Key, batch *ba
 
 	prev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets[i]
 		cmd.WriteUint32(uint32(index))
 
@@ -2154,6 +2207,10 @@ func (cmd *baseCommand) setBatchRead(policy *BatchPolicy, keys []*Key, batch *ba
 			}
 
 			prev = key
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -2251,6 +2308,7 @@ func (cmd *baseCommand) setBatchIndexRead(policy *BatchPolicy, records []*BatchR
 
 	prev = nil
 	for i := 0; i < max; i++ {
+		rowStart := cmd.dataOffset
 		index := offsets[i]
 		cmd.WriteUint32(uint32(index))
 
@@ -2297,6 +2355,10 @@ func (cmd *baseCommand) setBatchIndexRead(policy *BatchPolicy, records []*BatchR
 			}
 
 			prev = record
+		}
+
+		if cmd.splitRows {
+			cmd.nsBytes.addOut(key.namespace, cmd.dataOffset-rowStart)
 		}
 	}
 
@@ -3900,6 +3962,43 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 	notFirstIteration := false
 	isClientTimeout := false
 	loopCount := 0
+	// connWait is set when the last loop only waited for a pooled connection
+	// and was not an attempt (Tech Spec §2.3), so the next loop is not a
+	// command retry.
+	connWait := false
+	// An exhausted pool is one failed attempt per call, however many loops
+	// the call spends waiting on it.
+	exhaustedCounted := false
+	failuresBefore := cmd.attemptFailures
+
+	// One metrics_on branch per user API call. Load metricsEnabled at most
+	// once here, cache on the command, and never re-check atomics on the hot path.
+	// Do not call getNode here — that belongs inside the retry loop.
+	// Live counters/histograms stay on Node.stats; cluster only holds enable/sampler
+	// flags and a few aggregate counters.
+	// Batch node RPCs arrive with metricsSampledSet already true (parent owns
+	// command.count / cluster.latency / feature.*).
+	if !cmd.metricsSampledSet {
+		cmd.metricsSampled = false
+		cmd.metricsSampledSet = true
+		if cluster := cmd.metricsCluster(); cluster != nil && cluster.metricsEnabled.Load() {
+			if !cmd.usageSkip {
+				var filter *Expression
+				if p := ifc.getPolicy(ifc); p != nil {
+					if bp := p.GetBasePolicy(); bp != nil {
+						filter = bp.FilterExpression
+					}
+				}
+				cluster.recordUsage(ifc.commandType(), cmd.usageBackground, filter, cmd.usageObjectMapping)
+			}
+			cmd.metricsSampled = cluster.decideOperationalSample()
+			if cmd.metricsSampled {
+				cluster.recordCommandCount()
+			}
+		}
+	}
+	cmd.splitRows = cmd.metricsSampled && ifc.getNamespace() == nil
+	cmd.nsBytes = nsByteSplit{}
 
 	var err Error
 	// Execute command until successful, timed out or maximum iterations have been reached.
@@ -3912,7 +4011,8 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			if cmd.node != nil && cmd.node.cluster != nil {
 				cmd.node.cluster.maxRetriesExceededCount.GetAndIncrement()
 			}
-			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
+			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart, cmd.metricsSampled)
+			// Attempts already recorded per failure; do not double-count the synthetic exit.
 			return chainErrors(ErrMaxRetriesExceeded.err(), errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.commandSentCounter).setNode(cmd.node)
 		}
 
@@ -3930,6 +4030,11 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		}
 
 		if notFirstIteration {
+			if cmd.metricsSampled && !connWait {
+				if cluster := cmd.metricsCluster(); cluster != nil {
+					cluster.recordCommandRetry()
+				}
+			}
 			if cmd.node != nil {
 				applyTransactionRetryMetrics(cmd.node)
 			}
@@ -3941,9 +4046,12 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 						alreadyRetried, err := bc.retryBatch(bc, cmd.node.cluster, cmd.commandSentCounter)
 						if alreadyRetried {
 							// Batch was retried in separate subcommands. Complete this command.
-							applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
+							// Children already recorded attempt failures / latencies for their
+							// own RPCs — do not double-count on the parent.
+							applyTransactionMetrics(cmd.node, ifc.commandType(), transStart, cmd.metricsSampled)
 							if err != nil {
-								return chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+								err = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+								return err
 							}
 							return nil
 						}
@@ -3968,6 +4076,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			break
 		}
 		// set command node, so when you return a record it has the node
+		prevNode := cmd.node
 		cmd.node, err = ifc.getNode(ifc)
 		if cmd.node == nil || !cmd.node.IsActive() || err != nil {
 			isClientTimeout = false
@@ -3977,11 +4086,19 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 				errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
 			}
 
-			// Node is currently inactive. Retry.
+			// Node is currently inactive. Retry. Nothing was sent, so keep
+			// connWait: a deadline after a pool wait still records its timeout.
 			continue
 		}
+		connWait = false
 
-		metricsEnabled := cmd.node.cluster.metricsEnabled.Load()
+		// Cached sampler / metrics_on decision from before the retry loop.
+		sampled := cmd.metricsSampled
+
+		// Reset RPC timer when the attempt node changes (ns latency is RPC-scoped).
+		if sampled && (cmd.rpcStart.IsZero() || prevNode != cmd.node) {
+			cmd.rpcStart = time.Now()
+		}
 
 		// check if node has encountered too many errors
 		if err = cmd.node.validateErrorCount(); err != nil {
@@ -3991,12 +4108,18 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 			// chain the errors
 			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			cmd.recordAttemptFailure(ifc, err, false)
 
 			// Max error rate achieved, try again per policy
 			continue
 		}
 
-		if metricsEnabled {
+		if sampled {
+			cmd.attemptBytesIn = 0
+			cmd.attemptBytesOut = 0
+			if cmd.splitRows {
+				cmd.nsBytes.reset()
+			}
 			start := time.Now()
 			cmd.conn, err = ifc.getConnection(policy)
 			// Capture connection acquire time.
@@ -4013,19 +4136,58 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 			applyTransactionErrorMetrics(cmd.node)
 
-			// exit immediately if connection pool is exhausted and the corresponding policy option is set
-			if policy.ExitFastOnExhaustedConnectionPool && errors.Is(err, ErrConnectionPoolExhausted) {
+			// ErrConnectionPoolEmpty and ErrConnectionPoolExhausted share a
+			// result code, and errors.Is matches on the result code, so it
+			// cannot tell them apart. noConn keeps that match for the existing
+			// control flow; isConstError separates the two for metrics.
+			noConn := errors.Is(err, ErrConnectionPoolEmpty)
+			poolExhausted := isConstError(err, ErrConnectionPoolExhausted)
+			poolEmpty := noConn && !poolExhausted
+
+			if poolExhausted && cmd.node.metricsEnabled() {
+				cmd.node.stats.ConnectionsPoolExhausted.IncrementAndGet()
+			}
+
+			// ExitFast before commandSentCounter-- so the loop-exit .iter() still
+			// maps to Iteration 0 (iter sets Iteration = counter-1).
+			if policy.ExitFastOnExhaustedConnectionPool && noConn {
+				// The call returns this error: one failed attempt, not a client timeout.
+				cmd.recordAttemptFailure(ifc, err, false)
 				break
 			}
 
-			if errors.Is(err, ErrConnectionPoolEmpty) || errors.Is(err, ErrConnectionPoolExhausted) {
-				if errors.Is(err, ErrConnectionPoolExhausted) || (errors.Is(err, ErrConnectionPoolEmpty) && loopCount == 1) {
+			if noConn {
+				// No connection on the first loop can mean wait-for-conn timed out;
+				// treat as client timeout for replica selection in prepareRetry.
+				if loopCount == 1 {
 					isClientTimeout = true
 				}
 				// if the connection pool is empty, we still haven't tried
 				// the command to increase the iteration count.
 				cmd.commandSentCounter--
 			}
+			if poolEmpty {
+				// Waiting for a pooled connection is not an attempt (Tech Spec
+				// §2.3): nothing was sent, so record no failure, and the next
+				// loop is not a command retry.
+				connWait = true
+				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
+				continue
+			}
+			if poolExhausted {
+				// The first refusal in this call is its failed attempt; later
+				// refusals are the same wait (node.connections.pool.exhausted
+				// still counts each one).
+				if exhaustedCounted {
+					connWait = true
+				} else {
+					exhaustedCounted = true
+					cmd.recordAttemptFailure(ifc, err, false)
+				}
+				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
+				continue
+			}
+			cmd.recordAttemptFailure(ifc, err, isClientTimeout)
 			logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
 			continue
 		}
@@ -4044,9 +4206,10 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 			// All runtime exceptions are considered fatal. Do not retry.
 			// Close socket to flush out possible garbage. Do not put back in pool.
-			cmd.conn.Close()
+			cmd.conn.closeOnError()
 			cmd.conn = nil
-			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
+			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart, cmd.metricsSampled)
+			cmd.recordAttemptFailure(ifc, err, false)
 			return err
 		}
 
@@ -4064,13 +4227,17 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			// now that the deadline has been set in the buffer, compress the contents
 			if err = cmd.compress(); err != nil {
 				applyTransactionErrorMetrics(cmd.node)
-				return chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+				err = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+				cmd.recordAttemptFailure(ifc, err, false)
+				cmd.conn.closeOnError()
+				cmd.conn = nil
+				return err
 			}
 		}
 
 		// Send command.
 		cmd.commandWasSent = true
-		if metricsEnabled {
+		if sampled {
 			start := time.Now()
 			var dataSent int
 			dataSent, err = cmd.conn.Write(cmd.dataBuffer[:cmd.dataOffset])
@@ -4085,15 +4252,17 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 			// chain the errors
 			errChain = chainErrors(err, errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
-
+			isClientTimeout = isClientOriginTimeout(err)
+			cmd.recordAttemptFailure(ifc, err, isClientTimeout)
+			// Write IO errors are not client timeouts for prepareRetry (CLIENT-5833).
 			isClientTimeout = false
 			// try to salvage the connection
 			if cmd.conn.salvageConnection && policy.TimeoutDelay > 0 {
-				go ifc.salvageConn(policy.TimeoutDelay, cmd.conn, cmd.node)
+				startConnSalvage(ifc, policy.TimeoutDelay, cmd.conn, cmd.node)
 			} else {
 				// IO errors are considered temporary anomalies. Retry.
 				// Close socket to flush out possible garbage. Do not put back in pool.
-				cmd.conn.Close()
+				cmd.conn.closeOnError()
 			}
 
 			cmd.conn = nil
@@ -4103,7 +4272,7 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 		}
 
 		// Parse results.
-		if metricsEnabled {
+		if sampled {
 			start := time.Now()
 			err = ifc.parseResult(ifc, cmd.conn)
 			dataReceived := cmd.conn.totalReceived
@@ -4125,25 +4294,28 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 			}
 
 			if networkError(err) {
-				isClientTimeout = errors.Is(err, ErrTimeout)
+				isClientTimeout = isClientOriginTimeout(err)
 
 				if cmd.conn.salvageConnection && policy.TimeoutDelay > 0 {
 					// Do not close connection immediately, but give it a chance to recover
-					go ifc.salvageConn(policy.TimeoutDelay, cmd.conn, cmd.node)
+					cmd.recordAttemptFailure(ifc, err, isClientTimeout)
+					startConnSalvage(ifc, policy.TimeoutDelay, cmd.conn, cmd.node)
 					continue
 				} else {
 					// IO errors are considered temporary anomalies. Retry.
 					// Close socket to flush out possible garbage. Do not put back in pool.
-					cmd.conn.Close()
+					cmd.conn.closeOnError()
 				}
 
 				logger.Logger.Debug("Node %s: %s", cmd.node.String(), err.Error())
 
 				// retry only for non-streaming commands
 				if !cmd.oneShot {
+					cmd.recordAttemptFailure(ifc, err, isClientTimeout)
 					cmd.conn = nil
 					continue
 				}
+				// oneShot: fall through; terminal path records once below.
 			}
 
 			// close the connection
@@ -4154,15 +4326,20 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 				// Put connection back in pool.
 				cmd.node.PutConnection(cmd.conn)
 			} else {
-				cmd.conn.Close()
+				cmd.conn.closeOnError()
 				cmd.conn = nil
 			}
 
-			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
-			return errChain.setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			applyTransactionMetrics(cmd.node, ifc.commandType(), transStart, cmd.metricsSampled)
+			err = errChain.setInDoubt(ifc.isRead(), cmd.commandSentCounter)
+			// Classify from the attempt error (server TIMEOUT vs client socket timeout).
+			cmd.recordAttemptFailure(ifc, err, isClientOriginTimeout(errChain))
+			return err
 		}
 
-		applyTransactionMetrics(cmd.node, ifc.commandType(), transStart)
+		applyTransactionMetrics(cmd.node, ifc.commandType(), transStart, cmd.metricsSampled)
+		applySharedLatency(cmd, ifc, transStart)
+		applySharedBytesOnSuccess(cmd, ifc)
 
 		// Return a borrowed buffer to the pool. The candidate is decided before
 		// the connection buffer is restored and returned only after, so the pool
@@ -4186,12 +4363,16 @@ func (cmd *baseCommand) executeAt(ifc command, policy *BasePolicy, deadline time
 
 	}
 
-	// execution timeout
+	// execution timeout — prior attempts already recorded their failures.
 	if cmd.node != nil && cmd.node.cluster != nil {
 		cmd.node.cluster.totalTimeoutExceededCount.GetAndIncrement()
 	}
-	errChain = chainErrors(ErrTimeout.err(), errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
-	return errChain
+	if connWait && cmd.attemptFailures == failuresBefore {
+		// The deadline passed while waiting for a pooled connection and the
+		// call has recorded no failure, so record its client timeout once.
+		cmd.recordAttemptFailure(ifc, ErrTimeout.err(), true)
+	}
+	return chainErrors(ErrTimeout.err(), errChain).iter(cmd.commandSentCounter).setNode(cmd.node).setInDoubt(ifc.isRead(), cmd.commandSentCounter)
 }
 
 func (cmd *baseCommand) prepareBuffer(ifc command, deadline time.Time) Error {
@@ -4230,28 +4411,303 @@ func deviceOverloadError(err Error) bool {
 	return err.Matches(types.DEVICE_OVERLOAD)
 }
 
-func applyTransactionMetrics(node *Node, tt commandType, tb time.Time) {
-	if node != nil && node.cluster.MetricsEnabled() {
+func applyTransactionMetrics(node *Node, tt commandType, tb time.Time, metricsOn bool) {
+	if metricsOn && node != nil {
 		applyMetrics(tt, &node.stats, tb)
 	}
 }
 
+// applyTransactionErrorMetrics updates TransactionErrorCount for Client.Stats().
+// Always increments; namespace.* error splits stay sampler-gated.
 func applyTransactionErrorMetrics(node *Node) {
 	if node != nil {
 		node.stats.TransactionErrorCount.GetAndIncrement()
 	}
 }
 
+// applyTransactionRetryMetrics updates TransactionRetryCount for Client.Stats().
+// Always increments; detailed retry metrics stay sampler-gated.
 func applyTransactionRetryMetrics(node *Node) {
 	if node != nil {
 		node.stats.TransactionRetryCount.GetAndIncrement()
 	}
 }
 
+// commandPathMetrics returns the cached per-call sampler decision.
+// executeAt sets metricsSampledSet after a single metricsEnabled load.
+func (cmd *baseCommand) commandPathMetrics() bool {
+	return cmd.metricsSampled
+}
+
+// applySharedLatency records dual latency scopes on command success:
+//   - namespace.latency.* from rpcStart (logical RPC/sub-batch, including its retries)
+//   - cluster.latency.* from callStart (whole public call, including retries);
+//     skipped for batch child RPCs — the coordinator records cluster.latency.batch
+func applySharedLatency(cmd *baseCommand, ifc command, callStart time.Time) {
+	if cmd == nil || !cmd.metricsSampled {
+		return
+	}
+	ct := ifc.commandType()
+	if cmd.node != nil {
+		rpcStart := cmd.rpcStart
+		if rpcStart.IsZero() {
+			rpcStart = callStart
+		}
+		d := time.Since(rpcStart)
+		cmd.forEachNS(ifc, func(ns string) {
+			cmd.node.stats.addElapsedForCommand(ns, ct, d)
+		})
+	}
+	if cmd.metricsParentCall {
+		return
+	}
+	if cluster := cmd.metricsCluster(); cluster != nil {
+		cluster.addClusterLatency(latencyTypeForCommand(ct), time.Since(callStart))
+	}
+}
+
+// applySharedBytesOnSuccess commits attemptBytes{In,Out} once the RPC succeeded.
+func applySharedBytesOnSuccess(cmd *baseCommand, ifc command) {
+	if cmd == nil || !cmd.metricsSampled || cmd.node == nil {
+		return
+	}
+	in, out := cmd.attemptBytesIn, cmd.attemptBytesOut
+	if in == 0 && out == 0 {
+		return
+	}
+	if cmd.splitRows && cmd.nsBytes.mixed() {
+		cmd.nsBytes.apply(&cmd.node.stats, in, out)
+		return
+	}
+	cmd.forEachNS(ifc, func(ns string) {
+		cmd.node.stats.addSharedBytes(ns, in, out)
+	})
+}
+
+// nsByteSplit holds the row bytes of a sub-batch per namespace, so a
+// sub-batch with keys from several namespaces splits its bytes across them in
+// proportion to each namespace's row bytes (Tech Spec §2.3). The first row's
+// namespace is the command's own; it also takes bytes that belong to no row.
+// It allocates only when a second namespace appears.
+type nsByteSplit struct {
+	seen   bool
+	first  nsRowBytes
+	others []nsRowBytes
+}
+
+type nsRowBytes struct {
+	ns      string
+	in, out int64
+}
+
+func (s *nsByteSplit) row(ns string) *nsRowBytes {
+	if !s.seen {
+		s.first.ns, s.seen = ns, true
+		return &s.first
+	}
+	if s.first.ns == ns {
+		return &s.first
+	}
+	for i := range s.others {
+		if s.others[i].ns == ns {
+			return &s.others[i]
+		}
+	}
+	s.others = append(s.others, nsRowBytes{ns: ns})
+	return &s.others[len(s.others)-1]
+}
+
+func (s *nsByteSplit) addIn(ns string, n int) {
+	s.row(ns).in += int64(n)
+}
+
+func (s *nsByteSplit) addOut(ns string, n int) {
+	s.row(ns).out += int64(n)
+}
+
+// recordRowIn records the response bytes of the row that started at
+// rowStart. Call it on every path that leaves a fully read row.
+func (cmd *baseCommand) recordRowIn(ns string, rowStart int) {
+	if cmd.splitRows {
+		cmd.nsBytes.addIn(ns, cmd.dataOffset-rowStart)
+	}
+}
+
+// mixed reports rows from more than one namespace.
+func (s *nsByteSplit) mixed() bool {
+	return len(s.others) > 0
+}
+
+// reset zeroes the counts for a new attempt and keeps the namespaces.
+func (s *nsByteSplit) reset() {
+	s.first.in, s.first.out = 0, 0
+	for i := range s.others {
+		s.others[i].in, s.others[i].out = 0, 0
+	}
+}
+
+// apply adds the attempt's totals to each namespace. Each namespace gets its
+// row bytes and the first namespace the rest, so they add up to the totals.
+func (s *nsByteSplit) apply(stats *nodeStats, totalIn, totalOut int64) {
+	sumIn, sumOut := s.first.in, s.first.out
+	for _, r := range s.others {
+		sumIn += r.in
+		sumOut += r.out
+	}
+	restIn, restOut := totalIn, totalOut
+	for _, r := range s.others {
+		in := rowShare(totalIn, r.in, sumIn)
+		out := rowShare(totalOut, r.out, sumOut)
+		restIn -= in
+		restOut -= out
+		stats.addSharedBytes(r.ns, in, out)
+	}
+	stats.addSharedBytes(s.first.ns, restIn, restOut)
+}
+
+// rowShare is one namespace's part of total: its row bytes, or a part of
+// total in proportion to them when compression makes the rows add up to more
+// than total.
+func rowShare(total, rows, sum int64) int64 {
+	if sum <= total {
+		return rows
+	}
+	return total * rows / sum
+}
+
+// metricsCluster returns a cluster pointer already known to the command.
+// It never calls getNode — that would put partition resolution on the metrics path.
+func (cmd *baseCommand) metricsCluster() *Cluster {
+	if cmd.cluster != nil {
+		return cmd.cluster
+	}
+	if cmd.node != nil {
+		return cmd.node.cluster
+	}
+	return nil
+}
+
+// forEachNS invokes fn once per distinct namespace on the command.
+// Batch getNamespaces iters yield once per key; dedupe so multi-key same-ns
+// batches do not N× latency/bytes/error samples. Empty "" is the rollup bucket
+// when no namespace is resolved.
+func (cmd *baseCommand) forEachNS(ifc command, fn func(string)) {
+	if single := ifc.getNamespace(); single != nil {
+		fn(*single)
+		return
+	}
+	if nsMap := ifc.getNamespaces(); nsMap != nil {
+		// Fast path: single distinct namespace (common for same-ns batches) —
+		// avoid allocating a seen map.
+		var first string
+		var sawFirst bool
+		var rest map[string]struct{}
+		for ns := range nsMap {
+			if !sawFirst {
+				first = ns
+				sawFirst = true
+				continue
+			}
+			if ns == first {
+				continue
+			}
+			if rest == nil {
+				rest = map[string]struct{}{first: {}, ns: {}}
+				continue
+			}
+			rest[ns] = struct{}{}
+		}
+		if !sawFirst {
+			fn("")
+			return
+		}
+		if rest == nil {
+			fn(first)
+			return
+		}
+		for ns := range rest {
+			fn(ns)
+		}
+		return
+	}
+	fn("")
+}
+
+// setMetricsChild marks this command as a fan-out child of a public API call
+// that already owns command.count / cluster.latency / feature.*. Namespace RPC
+// instruments still record when sampled.
+func (cmd *baseCommand) setMetricsChild(sampled bool) {
+	cmd.metricsParentCall = true
+	cmd.metricsSampled = sampled
+	cmd.metricsSampledSet = true
+	cmd.usageSkip = true
+}
+
+// isClientOriginTimeout reports a client-side timeout (socket / total / pool),
+// not a server protocol TIMEOUT (fromServer). errors.Is(err, ErrTimeout) alone is
+// insufficient because it matches result-code TIMEOUT from either origin.
+func isClientOriginTimeout(err Error) bool {
+	if err == nil || !err.Matches(types.TIMEOUT, types.QUERY_TIMEOUT) {
+		return false
+	}
+	return !isServerError(err)
+}
+
+// isConstError reports whether err is exactly the constant error c: the same
+// result code and message. errors.Is matches on the result code alone.
+func isConstError(err Error, c *constAerospikeError) bool {
+	ae, ok := err.(*AerospikeError)
+	return ok && ae.ResultCode == c.ResultCode && ae.msg == c.msg
+}
+
+// recordAttemptFailure increments shared namespace.* error/timeout split counters for
+// one failed wire/setup attempt (Java SDK-aligned). Call on intermediate failures
+// that later succeed via retry as well as terminal failure. Do not record latency
+// here (success-only). Detailed ResultCodeCounts still update in parse via
+// updateOrInsert.
+func (cmd *baseCommand) recordAttemptFailure(ifc command, err Error, clientTimeout bool) {
+	if err == nil || !cmd.metricsSampled || cmd.node == nil {
+		return
+	}
+	cmd.attemptFailures++
+	if clientTimeout {
+		cmd.forEachNS(ifc, func(ns string) {
+			cmd.node.stats.addSharedError(ns, types.TIMEOUT, true)
+		})
+		return
+	}
+	rc := err.resultCode()
+	if rc == types.OK {
+		return
+	}
+	cmd.forEachNS(ifc, func(ns string) {
+		cmd.node.stats.addSharedError(ns, rc, false)
+	})
+}
+
 func applyConnectionRecoveredMetrics(node *Node) {
 	if node != nil {
 		node.stats.ConnectionsRecovered.GetAndIncrement()
 	}
+}
+
+// startConnSalvage runs TimeoutDelay drain in the background and tracks the
+// live recover_queue_size gauge (in-flight salvage). Matches Java recoverQueue
+// / Rust connections_recovering semantics without a central deque.
+func startConnSalvage(ifc command, timeoutDelay time.Duration, conn *Connection, node *Node) {
+	if conn == nil || node == nil {
+		return
+	}
+	cluster := node.cluster
+	if cluster != nil {
+		cluster.beginConnectionRecover()
+	}
+	go func() {
+		if cluster != nil {
+			defer cluster.endConnectionRecover()
+		}
+		ifc.salvageConn(timeoutDelay, conn, node)
+	}()
 }
 
 func applyMetrics(tt commandType, metrics *nodeStats, s time.Time) {
@@ -4303,75 +4759,56 @@ func (cmd *baseCommand) parseVersion(fieldCount int) *uint64 {
 }
 
 // applyDetailedMetricsParsing updates the detailed metrics for parsing time.
+// Shared namespace.bytes_in is deferred to applySharedBytesOnSuccess.
 func (cmd *baseCommand) applyDetailedMetricsParsing(ifc command, startTime time.Time, dataReceived int64) {
-	if cmd.node == nil || cmd.node.cluster == nil || !cmd.node.cluster.MetricsEnabled() {
+	if cmd.node == nil || !cmd.metricsSampled {
 		return
 	}
+	cmd.attemptBytesIn = dataReceived
 
 	end := uint64(time.Since(startTime).Microseconds())
 	ct := ifc.commandType()
 
-	if single := ifc.getNamespace(); single != nil {
-		arr := cmd.node.stats.getOrCreateMetricsArray(*single)
+	cmd.forEachNS(ifc, func(ns string) {
+		arr := cmd.node.stats.getOrCreateMetricsArray(ns)
 		cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
 		cm.Parsing.Add(end)
 		cm.BytesReceived.Add(uint64(dataReceived))
-	} else if nsMap := ifc.getNamespaces(); nsMap != nil {
-		for ns := range nsMap {
-			if ns == "" {
-				continue
-			}
-			arr := cmd.node.stats.getOrCreateMetricsArray(ns)
-			cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
-			cm.Parsing.Add(end)
-			cm.BytesReceived.Add(uint64(dataReceived))
-		}
-	}
+	})
 }
 
 // applyDetailedMetricsConnectionAq updates the detailed metrics for connection acquire time.
 func (cmd *baseCommand) applyDetailedMetricsConnectionAq(ifc command, startTime time.Time) {
+	if !cmd.metricsSampled || cmd.node == nil {
+		return
+	}
 	end := uint64(time.Since(startTime).Microseconds())
 	ct := ifc.commandType()
 
-	if single := ifc.getNamespace(); single != nil {
-		arr := cmd.node.stats.getOrCreateMetricsArray(*single)
+	cmd.forEachNS(ifc, func(ns string) {
+		arr := cmd.node.stats.getOrCreateMetricsArray(ns)
 		cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
 		cm.ConnectionAq.Add(end)
-	} else if nsMap := ifc.getNamespaces(); nsMap != nil {
-		for ns := range nsMap {
-			if ns == "" {
-				continue
-			}
-			arr := cmd.node.stats.getOrCreateMetricsArray(ns)
-			cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
-			cm.ConnectionAq.Add(end)
-		}
-	}
+	})
 }
 
-// applyDetailedMetricsDataSizeAndLatencyOnWrite updates the detailed metrics for bytes sent and transmission time.
+// applyDetailedMetricsDataSizeAndLatencyOnWrite updates detailed phase metrics for
+// bytes sent and transmission time. Shared namespace.bytes_out is deferred to
+// applySharedBytesOnSuccess.
 func (cmd *baseCommand) applyDetailedMetricsDataSizeAndLatencyOnWrite(ifc command, bytesSent int, startTime time.Time) {
+	if !cmd.metricsSampled || cmd.node == nil {
+		return
+	}
+	cmd.attemptBytesOut = int64(bytesSent)
 	end := uint64(time.Since(startTime).Microseconds())
 	ct := ifc.commandType()
 
-	if singleNS := ifc.getNamespace(); singleNS != nil {
-		if *singleNS != "" {
-			arr := cmd.node.stats.getOrCreateMetricsArray(*singleNS)
-			cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
-			cm.BytesSent.Add(uint64(bytesSent))
-			cm.Latency.Add(end)
-		}
-	} else if nsIter := ifc.getNamespaces(); nsIter != nil {
-		for ns := range nsIter {
-			if ns != "" {
-				arr := cmd.node.stats.getOrCreateMetricsArray(ns)
-				cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
-				cm.BytesSent.Add(uint64(bytesSent))
-				cm.Latency.Add(end)
-			}
-		}
-	}
+	cmd.forEachNS(ifc, func(ns string) {
+		arr := cmd.node.stats.getOrCreateMetricsArray(ns)
+		cm := cmd.node.stats.getOrCreateCommandMetric(arr, ct)
+		cm.BytesSent.Add(uint64(bytesSent))
+		cm.Latency.Add(end)
+	})
 }
 
 func (cmd *baseCommand) writeAndValidateBinName(binName string) (int, bool) {

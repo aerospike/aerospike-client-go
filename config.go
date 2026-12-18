@@ -1,4 +1,4 @@
-// Copyright 2014-2022 Aerospike, Inc.
+// Copyright 2014-2026 Aerospike, Inc.
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -35,6 +35,9 @@ import (
 
 var supportedVersions = map[string]struct{}{
 	"1.0.0": {},
+	"1.1.0": {},
+	// 1.2.0: metrics v3 keys (export_interval, exporter, report_dir, extended.*).
+	"1.2.0": {},
 }
 
 type DynConfig struct {
@@ -623,6 +626,10 @@ func (dc *DynConfig) generateDynamicBatchPolicy() *BatchPolicy {
 
 func (dc *DynConfig) generateDynamicMetricsPolicy() *MetricsPolicy {
 	policy := DefaultMetricsPolicy()
+	policy.OperationalEnabled = false
+	// metrics.exporter omitted: registered exporters plus the file writer when
+	// report_dir is set (explicit NONE emits nothing).
+	policy.Exporter = metricsExporterOmitted
 
 	policy = policy.mapDynamic(dc)
 

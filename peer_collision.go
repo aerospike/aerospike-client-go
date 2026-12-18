@@ -50,6 +50,8 @@ func (clstr *Cluster) validatePeer(ps *peers, p *peer) {
 				logPeerFailure = logger.Logger.Error
 			}
 			logPeerFailure("Add node `%s` (peer node `%s`) failed: `%s`", host, p.nodeName, err)
+			// Tier 0 cluster.nodes.invalid: one per failed validation attempt.
+			clstr.invalidNodeCount.IncrementAndGet()
 			continue
 		}
 

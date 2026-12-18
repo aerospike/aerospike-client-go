@@ -487,6 +487,8 @@ var _ = gg.Describe("Aerospike Node Tests", func() {
 				disabledPolicy.Password = *password
 				disabledPolicy.MaxErrorRate = 0 // Disable circuit breaker
 				disabledPolicy.UseServicesAlternate = *UseServicesAlternate
+				disabledPolicy.User = *user
+				disabledPolicy.Password = *password
 
 				disabledClient, err := as.NewClientWithPolicyAndHost(disabledPolicy, dbHosts...)
 				gm.Expect(err).ToNot(gm.HaveOccurred())
