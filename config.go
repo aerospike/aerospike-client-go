@@ -17,12 +17,16 @@ package aerospike
 import (
 	"context"
 	"fmt"
+	"maps"
 	"regexp"
 	"runtime/debug"
 	"strings"
+
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/aerospike/aerospike-client-go/v8/types"
 
 	dynconfig "github.com/aerospike/aerospike-client-go/v8/config"
 	registry "github.com/aerospike/aerospike-client-go/v8/config/registry"
@@ -36,8 +40,9 @@ var supportedVersions = map[string]struct{}{
 type DynConfig struct {
 	lock sync.RWMutex
 
-	config *dynconfig.Config
-	cancel context.CancelFunc
+	config  *dynconfig.Config
+	cancel  context.CancelFunc
+	stopped chan struct{} // closed when the watcher returns, so Close does not race its last log
 
 	configInitialized *atomic.Bool
 	client            *Client // Reference to the client to use for callbacks and cached policies.
@@ -48,6 +53,16 @@ type DynConfig struct {
 	scheme    string
 	dsn       string
 	logUpdate *atomic.Bool
+
+	// Factories registered on the construction policy, snapshotted when the
+	// watcher starts, and the instances built from them during the client
+	// creation load only; skipFactoryBuild is set after that load so a
+	// reload cannot call a factory. A reloaded file keeps the registered instances.
+	seedCandidateProviderFactories map[string]SeedCandidateProviderFactory
+	addressTranslatorFactories     map[string]AddressTranslatorFactory
+	registeredSeedProvider         SeedCandidateProvider
+	registeredTranslator           AddressTranslator
+	skipFactoryBuild               bool
 }
 
 func parseDsn(inputDsn string) map[string]string {
@@ -101,16 +116,22 @@ func newDynConfigWithCallBack(policy *ClientPolicy, fn func(config *dynconfig.Co
 
 	ctx, cancel := context.WithCancel(context.Background())
 	dynConfig := &DynConfig{
-		configInitialized: &atomic.Bool{},
-		logUpdate:         &atomic.Bool{},
-		metricsCallback:   fn,
-		scheme:            schema,
-		dsn:               urlPath,
-		configProvider:    provider,
-		cancel:            cancel,
+		configInitialized:              &atomic.Bool{},
+		logUpdate:                      &atomic.Bool{},
+		metricsCallback:                fn,
+		scheme:                         schema,
+		dsn:                            urlPath,
+		configProvider:                 provider,
+		cancel:                         cancel,
+		stopped:                        make(chan struct{}),
+		seedCandidateProviderFactories: maps.Clone(policy.seedCandidateProviderFactories),
+		addressTranslatorFactories:     maps.Clone(policy.addressTranslatorFactories),
 	}
 	dynConfig.logUpdate.Store(false)
 	dynConfig.initConfig()
+	// Registered factories run during the load above only; the watcher
+	// starts after this write, so no synchronization is needed.
+	dynConfig.skipFactoryBuild = true
 
 	go dynConfig.watchConfig(ctx, policy.ConfigInterval)
 
@@ -121,6 +142,9 @@ func newDynConfigWithCallBack(policy *ClientPolicy, fn func(config *dynconfig.Co
 func (dc *DynConfig) Close() {
 	if dc != nil && dc.cancel != nil {
 		dc.cancel()
+		if dc.stopped != nil {
+			<-dc.stopped
+		}
 	}
 }
 
@@ -184,11 +208,152 @@ func (dc *DynConfig) providerLoadConfig() {
 	}
 }
 
+// registerFactories calls the seed-provider and translator factories the
+// file names, each at most once, later loads reuse the instances.
+func (dc *DynConfig) registerFactories(config *dynconfig.Config) (err Error) {
+	if config.Static == nil || config.Static.Client == nil {
+		return nil
+	}
+	client := config.Static.Client
+
+	var configPath, providerName string
+	var builtProvider SeedCandidateProvider
+	var builtTranslator AddressTranslator
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = invalidFactory(configPath, providerName, fmt.Sprintf("factory failed: %v", recovered))
+		}
+		if err != nil {
+			// The file is ignored as a whole, so nothing built for it is used.
+			closeSeedProvider(builtProvider)
+			closeAddressTranslator(builtTranslator)
+			return
+		}
+		if builtProvider != nil {
+			dc.registeredSeedProvider = builtProvider
+		}
+		if builtTranslator != nil {
+			dc.registeredTranslator = builtTranslator
+		}
+	}()
+
+	if discovery := client.Discovery; discovery != nil && discovery.Provider != nil && dc.registeredSeedProvider == nil {
+		switch *discovery.Provider {
+		case seedProviderNameDns:
+			configPath, providerName = dnsConfigPath, seedProviderNameDns
+			provider, buildErr := dnsProviderFromConfig(discovery.DNS)
+			if buildErr != nil {
+				return buildErr
+			}
+			builtProvider = provider
+		case seedProviderNameAwsTags:
+			configPath, providerName = awsConfigPath, seedProviderNameAwsTags
+			provider, buildErr := awsProviderFromConfig(discovery.AWS)
+			if buildErr != nil {
+				return buildErr
+			}
+			builtProvider = provider
+		default:
+			if factory := dc.seedCandidateProviderFactories[*discovery.Provider]; factory != nil {
+				configPath, providerName = "static.client.discovery.provider", *discovery.Provider
+				provider, buildErr := factory(discovery.Options)
+				if buildErr != nil {
+					return invalidFactory(configPath, providerName, "factory failed: "+pluginBuildFailure(buildErr))
+				}
+				if provider == nil {
+					return invalidFactory(configPath, providerName, "factory returned nil")
+				}
+				builtProvider = provider
+			}
+		}
+	}
+
+	if translation := client.Translation; translation != nil && translation.Provider != nil && dc.registeredTranslator == nil {
+		if factory := dc.addressTranslatorFactories[*translation.Provider]; factory != nil {
+			configPath, providerName = "static.client.translation.provider", *translation.Provider
+			translator, buildErr := factory(translation.Options)
+			if buildErr != nil {
+				return invalidFactory(configPath, providerName, "factory failed: "+pluginBuildFailure(buildErr))
+			}
+			if translator == nil {
+				return invalidFactory(configPath, providerName, "factory returned nil")
+			}
+			builtTranslator = translator
+		}
+	}
+	return nil
+}
+
+func invalidFactory(configPath, providerName, detail string) Error {
+	return newError(types.PARAMETER_ERROR, "Invalid "+configPath+" value '"+providerName+"': "+detail)
+}
+
+func pluginBuildFailure(err error) string {
+	if ae, ok := err.(*AerospikeError); ok {
+		return ae.msg
+	}
+	return err.Error()
+}
+
+// pluginAtCreationOnly fails a reloaded file that names dns, aws-tags, or a
+// registered factory this client did not build at creation; only a restart
+// builds it. static uses constructor seeds. Built-in translators are reapplied
+// from the file.
+func (dc *DynConfig) pluginAtCreationOnly(config *dynconfig.Config) Error {
+	if config.Static == nil || config.Static.Client == nil {
+		return nil
+	}
+	client := config.Static.Client
+
+	if discovery := client.Discovery; discovery != nil && discovery.Provider != nil && dc.registeredSeedProvider == nil {
+		if seedProviderBuiltAtCreation(*discovery.Provider, dc.seedCandidateProviderFactories) {
+			return newError(types.PARAMETER_ERROR, "static.client.discovery.provider '"+*discovery.Provider+
+				"' is built at client creation; restart the client to apply it")
+		}
+	}
+	if translation := client.Translation; translation != nil && translation.Provider != nil && dc.registeredTranslator == nil {
+		if _, registered := dc.addressTranslatorFactories[*translation.Provider]; registered {
+			return newError(types.PARAMETER_ERROR, "static.client.translation.provider '"+*translation.Provider+
+				"' is built at client creation; restart the client to apply it")
+		}
+	}
+	return nil
+}
+
+// seedProviderBuiltAtCreation is true for dns, aws-tags, and a factory
+// registered on the policy. Those are snapshotted in registerFactories.
+func seedProviderBuiltAtCreation(name string, factories map[string]SeedCandidateProviderFactory) bool {
+	switch name {
+	case seedProviderNameDns, seedProviderNameAwsTags:
+		return true
+	}
+	_, registered := factories[name]
+	return registered
+}
+
 // initConfig is called only once on startup. It loads the config and
 // hydrates the static and dynamic policies. It also clears the cache to ensure that the new config is used.
 func (dc *DynConfig) initConfig() {
 	loadedConfig := dc.configProvider.LoadConfig(dc.dsn)
 	if loadedConfig != nil {
+		if err := validateStaticConfig(loadedConfig, dc.seedCandidateProviderFactories, dc.addressTranslatorFactories); err != nil {
+			// An invalid file is ignored as a whole, like any other bad
+			// file, and read again only after it changes.
+			logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
+			return
+		}
+		if dc.skipFactoryBuild {
+			// A registered provider is built during the client creation
+			// load only; a running cluster cannot adopt one. A file that
+			// needs a build now is rejected as a whole until a restart.
+			if err := dc.pluginAtCreationOnly(loadedConfig); err != nil {
+				logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
+				return
+			}
+		} else if err := dc.registerFactories(loadedConfig); err != nil {
+			logger.Logger.Warn("Failed to parse %s: %s", dc.dsn, err.Error())
+			return
+		}
 		dc.config = loadedConfig // Atomically store the config
 
 		if dc.client != nil {
@@ -207,7 +372,7 @@ func (dc *DynConfig) updateCachedPolicies() {
 	// It is used to ensure that the policies are updated when the config changes.
 
 	if dc.client != nil {
-		dc.hydrateStaticPolicyFromConfig()
+		// Static settings were applied at creation and are kept in the policy in use.
 		dc.hydrateDynamicPolicyFromConfig()
 	} else {
 		panic(fmt.Errorf("Client is not set in DynConfig, cannot update cached policies"))
@@ -237,24 +402,19 @@ func (dc *DynConfig) hydrateDynamicPolicyFromConfig() {
 }
 
 func (dc *DynConfig) generateStaticClientPolicy() *ClientPolicy {
-	policy := NewClientPolicy()
-
-	policy = policy.mapStatic(dc)
-
-	return policy
+	return dc.clientPolicyInUse().mapStatic(dc).withRuntimeLimits()
 }
 
 func (dc *DynConfig) generateDynamicClientPolicy() *ClientPolicy {
-	// Loading current client policy since static fields are set at init time
-	// We need to merge and preserve static and dynamic values.
-	policy := (*dc.client.dynDefaultClientPolicy).Load()
-	if policy == nil {
-		policy = NewClientPolicy()
+	return dc.clientPolicyInUse().mapDynamic(dc).withRuntimeLimits()
+}
+
+// clientPolicyInUse returns a copy of the cluster's policy so a reload never changes it.
+func (dc *DynConfig) clientPolicyInUse() *ClientPolicy {
+	if policy := (*dc.client.dynDefaultClientPolicy).Load(); policy != nil {
+		return policy.copy()
 	}
-
-	policy = policy.mapDynamic(dc)
-
-	return policy
+	return NewClientPolicy()
 }
 
 func (dc *DynConfig) generateDynamicWritePolicy() *WritePolicy {
@@ -508,6 +668,9 @@ Loop:
 		select {
 		case <-ctx.Done():
 			logger.Logger.Debug("Stopping config watch goroutine.")
+			if dc.stopped != nil {
+				close(dc.stopped)
+			}
 			break Loop
 		case <-time.After(configInterval):
 			tm := time.Now()
