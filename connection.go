@@ -84,6 +84,12 @@ type Connection struct {
 	totalReceived int64
 	// value of totalReceived once the current response is fully read; 0 if unknown
 	expectedReceived int64
+	// never reset, unlike totalReceived
+	hasReceived bool
+	// a TLS 1.3 alert ended the first read: the server refused the connection unread
+	rejectedBeforeFirstResponse bool
+	tls13                       bool
+	sentClientCert              bool
 
 	// histogram to adjust the buff size to optimal value over time
 	buffHist             *histogram.Log2
@@ -239,6 +245,7 @@ func startTLS(conn *Connection, policy *ClientPolicy, host *Host, address string
 	// Use version dependent clone function to clone the config
 	tlsConfig := policy.TlsConfig.Clone()
 	tlsConfig.ServerName = host.TLSName
+	tlsConfig.GetClientCertificate = recordClientCertificate(tlsConfig, &conn.sentClientCert)
 
 	sconn := tls.Client(conn.conn, tlsConfig)
 	if err := sconn.Handshake(); err != nil {
@@ -263,7 +270,54 @@ func startTLS(conn *Connection, policy *ClientPolicy, host *Host, address string
 	}
 
 	conn.conn = sconn
+	conn.tls13 = sconn.ConnectionState().Version == tls.VersionTLS13
 	return conn, nil
+}
+
+// recordClientCertificate chooses the client certificate as crypto/tls does and
+// records whether one was sent.
+func recordClientCertificate(cfg *tls.Config, sent *bool) func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
+	getCertificate, certificates := cfg.GetClientCertificate, cfg.Certificates
+	return func(cri *tls.CertificateRequestInfo) (*tls.Certificate, error) {
+		cert := new(tls.Certificate)
+		if getCertificate != nil {
+			c, err := getCertificate(cri)
+			if err != nil {
+				return nil, err
+			}
+			if c != nil {
+				cert = c
+			}
+		} else {
+			for i := range certificates {
+				if cri.SupportsCertificate(&certificates[i]) == nil {
+					cert = &certificates[i]
+					break
+				}
+			}
+		}
+		*sent = len(cert.Certificate) > 0
+		return cert, nil
+	}
+}
+
+// needsConfirmation reports whether the server may still refuse this
+// connection: under TLS 1.3 it checks the client certificate only after the
+// client's handshake, and without a login nothing has been read yet.
+func (ctn *Connection) needsConfirmation(policy *ClientPolicy) bool {
+	return ctn.tls13 && ctn.sentClientCert && !policy.RequiresAuthentication()
+}
+
+// confirmAccepted reads one info answer, so that a refused connection fails here
+// and not under a command.
+func (ctn *Connection) confirmAccepted(timeout time.Duration) Error {
+	if err := ctn.setTimeout(timeout, timeout); err != nil {
+		return err
+	}
+	if _, err := ctn.RequestInfo("node"); err != nil {
+		return newWrapNetworkError(err, "the server did not accept the TLS connection")
+	}
+	return nil
 }
 
 // remoteHost returns the IP address and port the connection is connected to, keeping host's TLS name.
@@ -338,12 +392,17 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 		}
 	}
 
+	if total > 0 {
+		ctn.hasReceived = true
+	}
+
 	if total == length {
 		// If all required bytes are read, ignore any potential error.
 		// The error will bubble up on the next network io if it matters.
 		return total, nil
 	}
 
+	ctn.rejectedBeforeFirstResponse = ctn.tls13 && !ctn.hasReceived && isTLSAlert(err)
 	aerr = chainErrors(errToAerospikeErr(ctn, err), aerr)
 
 	if ctn.node != nil {
@@ -357,6 +416,17 @@ func (ctn *Connection) Read(buf []byte, length int) (total int, aerr Error) {
 	}
 
 	return total, aerr
+}
+
+// isTLSAlert returns true if err is, or wraps, an alert sent by the TLS peer.
+func isTLSAlert(err error) bool {
+	var alertErr tls.AlertError
+	if errors.As(err, &alertErr) {
+		return true
+	}
+
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "remote error"
 }
 
 // IsConnected returns true if the connection is not closed yet.

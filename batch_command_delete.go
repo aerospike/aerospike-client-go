@@ -129,7 +129,7 @@ func (cmd *batchCommandDelete) parseRecordResults(ifc command, receiveSize int) 
 			}
 		} else {
 			cmd.records[batchIndex].Err = chainErrors(newCustomNodeError(cmd.node, resultCode), cmd.records[batchIndex].Err)
-			cmd.records[batchIndex].setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.commandSentCounter))
+			cmd.records[batchIndex].setError(cmd.node, resultCode, cmd.batchInDoubt(cmd.attr.hasWrite, cmd.inDoubtCounter()))
 		}
 	}
 	return true, nil
