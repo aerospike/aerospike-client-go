@@ -107,7 +107,7 @@ jobs:
 
       - name: Setup kind and AKO
         id: kind-ako
-        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@e70390d9ebb83dec81a97242688fde451225ab72
+        uses: aerospike/shared-workflows/.github/actions/setup-kind-ako@60998f4e064a9fc7ab8396ba1f96dcf7031567a0
         with:
           features-content: ${{ secrets.FEATURES_CONF }}
           ako-version: ${{ matrix.nlb && env.AKO_VERSION_NLB || env.AKO_VERSION_CONFIGURED_IP }}
