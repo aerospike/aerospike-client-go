@@ -76,6 +76,10 @@ jobs:
     name: L3 kind (${{ matrix.profile }})
     needs: [gate, profiles]
     if: needs.gate.outputs.enterprise == 'true'
+    # The called workflow requests id-token, and a run cannot start unless its caller grants it.
+    permissions:
+      contents: read
+      id-token: write
     strategy:
       fail-fast: false
       matrix:

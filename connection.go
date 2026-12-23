@@ -270,6 +270,7 @@ func startTLS(conn *Connection, policy *ClientPolicy, host *Host, address string
 	}
 
 	conn.conn = sconn
+	conn.limitReader.R = sconn
 	conn.tls13 = sconn.ConnectionState().Version == tls.VersionTLS13
 	return conn, nil
 }
