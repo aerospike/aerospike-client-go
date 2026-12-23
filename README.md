@@ -86,6 +86,25 @@ More examples illustrating the use of the API are located in the
 Details about the API are available in the [`docs`](docs) directory.
 
 <a name="Prerequisites"></a>
+## TLS
+
+Set `ClientPolicy.TlsConfig` to a `*tls.Config` to connect to a TLS-enabled server. The client uses a copy of it for every connection and never changes its `MinVersion`, `MaxVersion` or `CipherSuites`.
+
+With Go's defaults the client offers TLS 1.3 and TLS 1.2, and the server picks the newest version it allows: a configuration that sets only the CA and the client certificate uses TLS 1.3 against a server that allows it (`protocols TLSv1.3` in the server's `tls` block; server 8.2.1 or later) and TLS 1.2 against a server that does not. To limit the client to one version, set `MinVersion` and `MaxVersion`:
+
+```go
+clientPolicy.TlsConfig = &tls.Config{
+	RootCAs:      serverPool,
+	Certificates: clientCerts,
+	MinVersion:   tls.VersionTLS13,
+	MaxVersion:   tls.VersionTLS13,
+}
+```
+
+A client limited to a version the server does not allow fails to connect with a TLS protocol error (`remote error: tls: protocol version not supported`). Go's `crypto/tls` never offers TLS 1.0 or 1.1 as a client unless `MinVersion` asks for them.
+
+Under TLS 1.3 a server checks the client's certificate after the client's handshake is over, so a certificate the server refuses (one on its `cert-blacklist`, say) is reported only on the first read of the connection. When the client presents a certificate over TLS 1.3 and no login follows, it confirms each new connection with one small info request before any command uses it. A refused certificate therefore fails the connection, as it does under TLS 1.2, and never a command: no write is reported in doubt for it.
+
 ## Prerequisites
 
 [Go](http://golang.org) version v1.23+ is required.

@@ -1,5 +1,30 @@
 # Change History
 
+## December 21 2026: v8.11.0
+
+- New Features
+  - [CLIENT-5732] Added pluggable seed discovery and address translation: DNS (A, AAAA and SRV) and AWS EC2 tag seed providers, built-in static-map, port-map and pass-through address translators, periodic seed refresh in thread or tend mode, and discovery and translation settings loaded from a YAML config file.
+  - [CLIENT-5438] Added vector support: a native vector bin type, vector distance and vector bin expressions, and Top-K queries ranked on each node and merged on the client.
+  - [CLIENT-6003] Added the `BackupAdmin` and `RestoreAdmin` privileges from server 8.2.1. `QueryRole` and `QueryRoles` no longer fail with INVALID_PRIVILEGE when a role holds one.
+
+- Fixes
+  - [CLIENT-5947] In FIPS 140-3 mode (`crypto/fips140.Enabled()`), the client no longer runs bcrypt, which is not FIPS-approved. `AuthModeInternal` with credentials is refused at client creation, `AuthModeExternal` logins send only the clear password over TLS, and `AuthModePKI` logins send no credentials. `CreateUser` and `ChangePassword` return an error instead of hashing. `CreatePKIUser` now sends the server's fixed no-password marker instead of hashing it, in every mode. Behavior outside FIPS mode is unchanged.
+  - [CLIENT-5948] `AuthModeExternal` logins send only the user and the clear password in every mode, no longer the unused bcrypt credential, and neither `AuthModeExternal` nor `AuthModePKI` logins run bcrypt.
+  - [CLIENT-6062] Fixed where a server TIMEOUT on one batch record closed the connection and retried the whole batch. The connection is kept, the record reports TIMEOUT, and timed-out deletes and UDFs are marked in doubt.
+  - [CLIENT-6095] Fixed where a client certificate the server refused over TLS 1.3 left writes in doubt. New TLS 1.3 connections are confirmed before first use, and a TLS alert on a connection's first read is retried as a connection failure.
+  - [CLIENT-6230] Fixed where a node's pooled connections stayed on a dead entrance IP after a zone loss. Each node is now pinned to the IP address it validated on.
+  - [CLIENT-6257] Fixed where a seed-only cluster never connected the node that replaced a seed.
+  - [CLIENT-5981] Fixed where a peer was locked out when one of its addresses answered as another known node. That address is now skipped.
+  - [CLIENT-5980] Fixed where the startup wait spun when a peer was advertised at a load balancer in front of several nodes.
+  - [CLIENT-5848] Fixed where two peers that validated as the same address or node were both added, and where a failing node did not move to another address of its hostname.
+  - [CLIENT-5761] Fixed where list operations returned PARAMETER_ERROR instead of BIN_NAME_TOO_LONG for a long bin name, and where SelectByPath and ModifyByPath accepted an empty bin name.
+
+- Improvements
+  - [CLIENT-5947] The FIPS CI job now builds against the certified Go Cryptographic Module (`GOFIPS140=v1.0.0`) and runs a real PKI login against a TLS- and security-enabled Enterprise server.
+  - [CLIENT-6254] Discovery plugins embed `SeedCandidateProviderDefaults` or `AddressTranslatorDefaults` for their optional methods (`Close`, `SupportsDeadline`, `OnClusterViewChanged`), and custom translators are notified when the cluster view changes.
+  - [CLIENT-5965] Top-K queries are no longer retried on TIMEOUT, and the docs cover the server's query run-time limit and order-by jobs limit.
+  - [CLIENT-5985] Vector distance expressions are encoded as one op with a metric argument, as the server expects.
+
 ## November 30 2026: v8.10.0
 
 - Fixes

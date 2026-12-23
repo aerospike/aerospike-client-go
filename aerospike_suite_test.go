@@ -46,7 +46,7 @@ var (
 	port                 = flag.Int("p", 3000, "Aerospike server seed hostname or IP address port number.")
 	user                 = flag.String("U", "", "Username.")
 	password             = flag.String("P", "", "Password.")
-	authMode             = flag.String("A", "internal", "Authentication mode: internal | external")
+	authMode             = flag.String("A", "internal", "Authentication mode: internal | external | pki")
 	useReplicas          = flag.Bool("use-replicas", false, "Aerospike will use replicas as well as master partitions.")
 	debug                = flag.Bool("debug", false, "Will set the logging level to DEBUG.")
 	namespace            = flag.String("n", "test", "Namespace")
@@ -82,9 +82,8 @@ func initTestVars() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	logger := log.New(&buf, "", log.LstdFlags|log.Lshortfile)
 	logger.SetOutput(os.Stdout)
-	asl.Logger.SetLogger(logger)
-
 	if *debug {
+		as.SetSuiteLogOutput(logger)
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
@@ -95,12 +94,14 @@ func initTestVars() {
 	}
 
 	*authMode = strings.ToLower(strings.TrimSpace(*authMode))
-	if *authMode != "internal" && *authMode != "external" {
-		log.Fatalln("Invalid auth mode: only `internal` and `external` values are accepted.")
-	}
-
-	if *authMode == "external" {
+	switch *authMode {
+	case "internal":
+	case "external":
 		clientPolicy.AuthMode = as.AuthModeExternal
+	case "pki":
+		clientPolicy.AuthMode = as.AuthModePKI
+	default:
+		log.Fatalln("Invalid auth mode: only `internal`, `external` and `pki` values are accepted.")
 	}
 
 	// setup TLS
@@ -127,6 +128,7 @@ func initTestVars() {
 	}
 
 	printConnectedNodes(client)
+	expectDiscoveredNodes(client)
 
 	defaultBatchPolicy := newSuiteBatchPolicy()
 	defaultWritePolicy := as.NewWritePolicy(0, 0)
@@ -178,12 +180,30 @@ func printConnectedNodes(client *as.Client) {
 	}
 }
 
+func expectDiscoveredNodes(client *as.Client) {
+	want := strings.TrimSpace(os.Getenv("AEROSPIKE_TEST_EXPECT_NODES"))
+	if want == "" {
+		return
+	}
+	n, err := strconv.Atoi(want)
+	if err != nil || n < 1 {
+		log.Fatalf("AEROSPIKE_TEST_EXPECT_NODES=%q, want a positive integer", want)
+	}
+	if got := len(client.GetNodes()); got != n {
+		log.Fatalf("client discovered %d nodes, want %d", got, n)
+	}
+}
+
+func skipSuiteConnect() bool {
+	return os.Getenv("AEROSPIKE_TEST_SKIP_SUITE_CLIENT") != ""
+}
+
 func TestMain(m *testing.M) {
 	rand.Seed(time.Now().UnixNano())
 	flag.Parse()
-
-	// setup the client object
-	initTestVars()
+	if !skipSuiteConnect() {
+		initTestVars()
+	}
 	os.Exit(m.Run())
 }
 
@@ -192,6 +212,30 @@ func TestAerospike(t *testing.T) {
 
 	gm.RegisterFailHandler(gg.Fail)
 	gg.RunSpecs(t, "Aerospike Client Library Suite")
+}
+
+func registerUDFFromFile(path, filename string) {
+	regTask, err := client.RegisterUDFFromFile(nil, path+filename+".lua", filename+".lua", as.LUA)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+
+	// wait until UDF is created
+	gm.Expect(<-regTask.OnComplete()).ToNot(gm.HaveOccurred())
+}
+
+func registerUDF(udf, moduleName string) {
+	regTask, err := client.RegisterUDF(nil, []byte(udf), moduleName, as.LUA)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+
+	// wait until UDF is created
+	gm.Expect(<-regTask.OnComplete()).ToNot(gm.HaveOccurred())
+}
+
+func removeUDF(moduleName string) {
+	remTask, err := client.RemoveUDF(nil, moduleName)
+	gm.Expect(err).ToNot(gm.HaveOccurred())
+
+	// wait until UDF is created
+	gm.Expect(<-remTask.OnComplete()).ToNot(gm.HaveOccurred())
 }
 
 func isEnterpriseEdition() bool {
@@ -254,6 +298,45 @@ func info(client *as.Client, feature string) string {
 	}
 
 	return infoMap[feature]
+}
+
+// serverConfig returns one setting from the first node's get-config for
+// context, such as "service" or "namespace;id=test".
+func serverConfig(context, name string) (string, bool) {
+	for _, setting := range strings.Split(info(client, "get-config:context="+context), ";") {
+		if value, found := strings.CutPrefix(setting, name+"="); found {
+			return value, true
+		}
+	}
+	return "", false
+}
+
+// setConfigOnEveryNode sends a set-config command to every node and expects
+// each to accept it.
+func setConfigOnEveryNode(command string) {
+	for _, node := range client.GetNodes() {
+		result, err := node.RequestInfo(as.NewInfoPolicy(), command)
+		gm.ExpectWithOffset(1, err).ToNot(gm.HaveOccurred())
+		gm.ExpectWithOffset(1, result[command]).To(gm.Equal("ok"), node.GetName())
+	}
+}
+
+// serverStat sums a statistic over the nodes, read with infoCommand such as
+// "statistics" or "namespace/test".
+func serverStat(infoCommand, name string) int {
+	total := 0
+	for _, node := range client.GetNodes() {
+		result, err := node.RequestInfo(as.NewInfoPolicy(), infoCommand)
+		gm.ExpectWithOffset(1, err).ToNot(gm.HaveOccurred())
+		for _, stat := range strings.Split(result[infoCommand], ";") {
+			if value, found := strings.CutPrefix(stat, name+"="); found {
+				count, err := strconv.Atoi(value)
+				gm.ExpectWithOffset(1, err).ToNot(gm.HaveOccurred())
+				total += count
+			}
+		}
+	}
+	return total
 }
 
 func initTLS() *tls.Config {

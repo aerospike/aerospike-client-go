@@ -39,40 +39,44 @@ package aerospike
 
 import (
 	"flag"
+	"fmt"
 	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	gg "github.com/onsi/ginkgo/v2"
 	gm "github.com/onsi/gomega"
 )
 
-var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
+var _ = gg.Describe("ClientPolicy.IpMap translation", gg.Label("discovery"), func() {
 
 	// ---- 1a. ParseHost: the leaf translation, exercised directly. ----
 	gg.Describe("ParseHost", func() {
 
 		gg.It("leaves the address unchanged when the map is nil", func() {
-			p := peerListParser{ipMap: nil}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(nil))}
 			assertParseHost(p, "10.88.0.7:3100", "10.88.0.7", 3100)
 		})
 
 		gg.It("leaves the address unchanged when the host has no entry", func() {
-			p := peerListParser{ipMap: map[string]string{"9.9.9.9": "1.1.1.1"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"9.9.9.9": "1.1.1.1"}))}
 			assertParseHost(p, "10.88.0.7:3100", "10.88.0.7", 3100)
 		})
 
 		gg.It("ignores an empty mapping value", func() {
-			p := peerListParser{ipMap: map[string]string{"10.88.0.7": ""}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": ""}))}
 			assertParseHost(p, "10.88.0.7:3100", "10.88.0.7", 3100)
 		})
 
 		gg.It("replaces the host only and preserves the advertised port (Java/C parity)", func() {
-			p := peerListParser{ipMap: map[string]string{"10.88.0.7": "127.0.0.1"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "127.0.0.1"}))}
 			assertParseHost(p, "10.88.0.7:3100", "127.0.0.1", 3100)
 		})
 
 		gg.It("replaces both host and port when the value carries a port (NLB extension)", func() {
-			p := peerListParser{ipMap: map[string]string{"10.88.0.7": "127.0.0.1:3100"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "127.0.0.1:3100"}))}
 			assertParseHost(p, "10.88.0.7:3100", "127.0.0.1", 3100)
 		})
 
@@ -80,7 +84,7 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
 			// The map key is the bare host. An entry that includes the port must
 			// NOT match — this is the contract that lets one internal host map
 			// regardless of the port it was advertised on.
-			p := peerListParser{ipMap: map[string]string{"10.88.0.7:3100": "127.0.0.1:9999"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7:3100": "127.0.0.1:9999"}))}
 			assertParseHost(p, "10.88.0.7:3100", "10.88.0.7", 3100) // unchanged
 		})
 
@@ -88,34 +92,45 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
 			// When the advertised address carries no port, defPort is used first,
 			// then a host-only mapping preserves that resolved port.
 			defPort := int64(3000)
-			p := peerListParser{defPort: &defPort, ipMap: map[string]string{"10.88.0.7": "127.0.0.1"}}
+			p := peerListParser{defPort: &defPort, cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "127.0.0.1"}))}
 			assertParseHost(p, "10.88.0.7", "127.0.0.1", 3000)
 		})
 
 		gg.It("keys an IPv6 advertised address on the bracket-stripped host", func() {
-			p := peerListParser{ipMap: map[string]string{"fe80::1": "127.0.0.1:3100"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"fe80::1": "127.0.0.1:3100"}))}
 			assertParseHost(p, "[fe80::1]:3000", "127.0.0.1", 3100)
 		})
 
 		gg.It("maps several internal hosts behind one NLB name to distinct ports", func() {
-			p := peerListParser{ipMap: map[string]string{
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{
 				"10.0.0.1": "nlb.example.com:4001",
 				"10.0.0.2": "nlb.example.com:4002",
-			}}
+			}))}
 			assertParseHost(p, "10.0.0.1:3000", "nlb.example.com", 4001)
 			assertParseHost(p, "10.0.0.2:3000", "nlb.example.com", 4002)
 		})
 
 		gg.It("treats a value with no colon as a bare host, preserving the port", func() {
-			p := peerListParser{ipMap: map[string]string{"10.88.0.7": "reachable.internal"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "reachable.internal"}))}
 			assertParseHost(p, "10.88.0.7:3100", "reachable.internal", 3100)
 		})
 
 		gg.It("treats a value whose colon-suffix is not a port as a whole host", func() {
 			// e.g. a bracketed IPv6 literal: the text after the last ':' ("1]") is
 			// not numeric, so the entire value is used as the host, port preserved.
-			p := peerListParser{ipMap: map[string]string{"10.88.0.7": "[fe80::1]"}}
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "[fe80::1]"}))}
 			assertParseHost(p, "10.88.0.7:3100", "[fe80::1]", 3100)
+		})
+
+		gg.It("treats an IPv6 literal value ending in digits as a whole host, preserving the port", func() {
+			// The trailing "::10" group is hex digits of the address, not a port.
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "2001:db8:ffff::10"}))}
+			assertParseHost(p, "10.88.0.7:3100", "2001:db8:ffff::10", 3100)
+		})
+
+		gg.It("treats an IPv6 literal value ending in a hex letter as a whole host, preserving the port", func() {
+			p := peerListParser{cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "2001:db8::a"}))}
+			assertParseHost(p, "10.88.0.7:3100", "2001:db8::a", 3100)
 		})
 	})
 
@@ -124,8 +139,8 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
 
 		gg.It("parses the real empty single-node fixture without translating anything", func() {
 			p := peerListParser{
-				buf:   []byte("0,3000,[]"), // captured: peers-clear-std on a single node
-				ipMap: map[string]string{"10.88.0.7": "127.0.0.1:3100"},
+				buf:     []byte("0,3000,[]"), // captured: peers-clear-std on a single node
+				cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "127.0.0.1:3100"})),
 			}
 			gm.Expect(p.Parse()).ToNot(gm.HaveOccurred())
 			gm.Expect(p.generation()).To(gm.Equal(int64(0)))
@@ -141,10 +156,10 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
 				"[BB9050033AC4202,,[192.168.5.5:3200]]]" // no entry -> untouched
 			p := peerListParser{
 				buf: []byte(buf),
-				ipMap: map[string]string{
+				cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{
 					"10.88.0.7": "127.0.0.1:3100",
 					"10.88.0.8": "127.0.0.1:3200",
-				},
+				})),
 			}
 
 			gm.Expect(p.Parse()).ToNot(gm.HaveOccurred())
@@ -180,8 +195,8 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
 			// node_validator wraps the service-address string in brackets and passes
 			// the seed's TLS name through, exactly as reproduced here.
 			p := peerListParser{
-				buf:   []byte("[10.88.0.7:3100]"), // captured: service-clear-std
-				ipMap: map[string]string{"10.88.0.7": "127.0.0.1:3100"},
+				buf:     []byte("[10.88.0.7:3100]"), // captured: service-clear-std
+				cluster: translationCluster(NewStaticMapAddressTranslator(map[string]string{"10.88.0.7": "127.0.0.1:3100"})),
 			}
 			hosts, err := p.readHosts("cluster-tls-name")
 			gm.Expect(err).ToNot(gm.HaveOccurred())
@@ -200,6 +215,355 @@ var _ = gg.Describe("ClientPolicy.IpMap translation", func() {
 		})
 	})
 })
+
+type recordingAddressTranslator struct {
+	AddressTranslatorDefaults
+	endpoints []Endpoint
+}
+
+func (translator *recordingAddressTranslator) Translate(advertised Endpoint) (Host, bool) {
+	translator.endpoints = append(translator.endpoints, advertised)
+	return Host{}, false
+}
+
+var _ = gg.Describe("Peers parsing with a translator", gg.Label("discovery"), func() {
+
+	const twoPeerReply = "7,3000,[[BB9010011AC4202,,[10.88.0.7]],[BB9020011AC4202,peer-2.internal,[10.88.0.8:3200]]]"
+
+	gg.It("hands the translator each advertised endpoint with its peer identity", func() {
+		recorder := &recordingAddressTranslator{}
+		parser := peerListParser{
+			buf:     []byte(twoPeerReply),
+			cluster: translationClusterAlternate(recorder),
+		}
+
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+
+		gm.Expect(recorder.endpoints).To(gm.HaveLen(2))
+		gm.Expect(recorder.endpoints[0]).To(gm.Equal(Endpoint{
+			NodeName: "BB9010011AC4202", Host: "10.88.0.7", Port: 3000, SourceList: SourceListAlternate}))
+		gm.Expect(recorder.endpoints[1]).To(gm.Equal(Endpoint{
+			NodeName: "BB9020011AC4202", TLSName: "peer-2.internal", Host: "10.88.0.8", Port: 3200, SourceList: SourceListAlternate}))
+	})
+
+	gg.It("keeps the peer and drops only the missed address under strict handling", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{"10.88.0.7:3000": "gateway.example.com:30001"})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		policy.TranslationOnMiss = TranslationMissStrict
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+		parser := peerListParser{
+			buf:     []byte(twoPeerReply),
+			cluster: cluster,
+		}
+
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(parser.peers).To(gm.HaveLen(2))
+
+		gm.Expect(parser.peers[0].hosts).To(gm.HaveLen(1))
+		gm.Expect(parser.peers[0].hosts[0].Name).To(gm.Equal("gateway.example.com"))
+		gm.Expect(parser.peers[0].hosts[0].Port).To(gm.Equal(30001))
+
+		gm.Expect(parser.peers[1].hosts).To(gm.BeEmpty())
+	})
+
+	gg.It("keeps the advertised address on a pass_through miss and warns once", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{"10.88.0.7:3000": "gateway.example.com:30001"})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+		logs := captureWarnLogs()
+		parser := peerListParser{
+			buf:     []byte(twoPeerReply),
+			cluster: cluster,
+		}
+
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(parser.peers[1].hosts).To(gm.HaveLen(1))
+		gm.Expect(parser.peers[1].hosts[0].Name).To(gm.Equal("10.88.0.8"))
+		gm.Expect(parser.peers[1].hosts[0].Port).To(gm.Equal(3200))
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(1))
+		gm.Expect(logs.snapshot()[0]).To(gm.And(
+			gm.ContainSubstring("BB9020011AC4202"),
+			gm.ContainSubstring("10.88.0.8:3200"),
+			gm.ContainSubstring("Connecting to the advertised address"),
+		))
+	})
+
+	gg.It("warns once per node and advertised address on a pass_through miss, keeps that address, and warns again after a move", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{
+			"10.0.0.1:3000": "lb.example.com:31001",
+			"10.0.0.2:3001": "lb.example.com:31002",
+		})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		policy.UseServicesAlternate = true
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+
+		logs := captureWarnLogs()
+		alt := "5,3000,[[BB9A,,[203.0.113.1:30001]],[BB9B,,[203.0.113.2:30002]]]"
+
+		parser := peerListParser{buf: []byte(alt), cluster: cluster, sourceList: SourceListAlternate}
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(parser.peers[0].hosts[0].Name).To(gm.Equal("203.0.113.1"))
+		gm.Expect(parser.peers[0].hosts[0].Port).To(gm.Equal(30001))
+		gm.Expect(parser.peers[1].hosts[0].Name).To(gm.Equal("203.0.113.2"))
+		gm.Expect(parser.peers[1].hosts[0].Port).To(gm.Equal(30002))
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(2))
+		gm.Expect(logs.snapshot()[0]).To(gm.And(
+			gm.ContainSubstring("port-map"),
+			gm.ContainSubstring("BB9A"),
+			gm.ContainSubstring("203.0.113.1:30001"),
+			gm.ContainSubstring("in the alternate list"),
+			gm.ContainSubstring("Connecting to the advertised address"),
+		))
+		gm.Expect(logs.snapshot()[1]).To(gm.And(
+			gm.ContainSubstring("port-map"),
+			gm.ContainSubstring("BB9B"),
+			gm.ContainSubstring("203.0.113.2:30002"),
+			gm.ContainSubstring("in the alternate list"),
+			gm.ContainSubstring("Connecting to the advertised address"),
+		))
+
+		again := peerListParser{buf: []byte(alt), cluster: cluster, sourceList: SourceListAlternate}
+		gm.Expect(again.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(2))
+
+		moved := strings.ReplaceAll(alt, "203.0.113.2:30002", "203.0.113.2:30003")
+		changed := peerListParser{buf: []byte(moved), cluster: cluster, sourceList: SourceListAlternate}
+		gm.Expect(changed.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(changed.peers[1].hosts[0].Port).To(gm.Equal(30003))
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(3))
+		gm.Expect(logs.snapshot()[2]).To(gm.And(
+			gm.ContainSubstring("BB9B"),
+			gm.ContainSubstring("203.0.113.2:30003"),
+		))
+	})
+
+	gg.It("does not warn on a pass_through miss when translate is called without the cluster miss map", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{
+			"10.0.0.1:3000": "lb.example.com:31001",
+		})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		logs := captureWarnLogs()
+		host, err := translate(translator, TranslationMissPassThrough, Endpoint{
+			NodeName: "BB9A", Host: "203.0.113.1", Port: 30001, SourceList: SourceListAlternate,
+		}, nil, true)
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		gm.Expect(host.Name).To(gm.Equal("203.0.113.1"))
+		gm.Expect(logs.snapshot()).To(gm.BeEmpty())
+	})
+
+	gg.It("does not warn when a user-set translator finds a mapping for the advertised address", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{"203.0.113.1:30001": "lb.example.com:31001"})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+		logs := captureWarnLogs()
+
+		parser := peerListParser{buf: []byte("5,3000,[[BB9A,,[203.0.113.1:30001]]]"), cluster: cluster}
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(parser.peers[0].hosts[0].Name).To(gm.Equal("lb.example.com"))
+		gm.Expect(parser.peers[0].hosts[0].Port).To(gm.Equal(31001))
+		gm.Expect(logs.snapshot()).To(gm.BeEmpty())
+	})
+
+	gg.It("drops a strict miss and logs the mapping error on every tend, not the pass_through warning", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{"10.0.0.9:3000": "lb.example.com:31009"})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		policy.TranslationOnMiss = TranslationMissStrict
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+		logs := captureWarnLogs()
+		peers := "5,3000,[[BB9A,,[203.0.113.1:30001]]]"
+
+		for range 2 {
+			parser := peerListParser{buf: []byte(peers), cluster: cluster}
+			gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+			gm.Expect(parser.peers[0].hosts).To(gm.BeEmpty())
+		}
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(2))
+		for _, msg := range logs.snapshot() {
+			gm.Expect(msg).To(gm.ContainSubstring("Add a mapping"))
+			gm.Expect(msg).ToNot(gm.ContainSubstring("Connecting to the advertised address"))
+		}
+	})
+
+	gg.It("warns again when the same node advertises a different address, including when it changes back", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{"10.0.0.9:3000": "lb.example.com:31009"})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+		logs := captureWarnLogs()
+
+		for _, address := range []string{"203.0.113.1:30001", "203.0.113.1:30002", "203.0.113.1:30001", "203.0.113.1:30001"} {
+			parser := peerListParser{buf: []byte("5,3000,[[BB9A,,[" + address + "]]]"), cluster: cluster}
+			gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+		}
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(3))
+		for i, address := range []string{"203.0.113.1:30001", "203.0.113.1:30002", "203.0.113.1:30001"} {
+			gm.Expect(logs.snapshot()[i]).To(gm.And(
+				gm.ContainSubstring("BB9A"),
+				gm.ContainSubstring(address),
+				gm.ContainSubstring("Connecting to the advertised address"),
+			))
+		}
+	})
+
+	gg.It("warns once per node when concurrent tends miss the same advertised addresses", func() {
+		translator, err := NewPortMapAddressTranslator(map[string]string{"10.0.0.9:3000": "lb.example.com:31009"})
+		gm.Expect(err).ToNot(gm.HaveOccurred())
+		policy := NewClientPolicy()
+		policy.AddressTranslator = translator
+		stored := new(atomic.Pointer[ClientPolicy])
+		stored.Store(policy)
+		cluster := &Cluster{clientPolicy: stored}
+		cluster.setAddressTranslator(policy)
+		logs := captureWarnLogs()
+		const workers, tends = 8, 50
+		shared := Endpoint{NodeName: "BBFF", Host: "203.0.113.255", Port: 30255}
+
+		var wg sync.WaitGroup
+		for worker := range workers {
+			wg.Add(1)
+			go func() {
+				defer gg.GinkgoRecover()
+				defer wg.Done()
+				own := Endpoint{NodeName: fmt.Sprintf("BB%02X", worker), Host: "203.0.113.1", Port: 30001 + worker}
+				for range tends {
+					for _, advertised := range []Endpoint{own, shared} {
+						host, err := cluster.translate(advertised.NodeName, advertised.TLSName, advertised.Host, advertised.Port)
+						gm.Expect(err).ToNot(gm.HaveOccurred())
+						gm.Expect(host.Port).To(gm.Equal(advertised.Port))
+					}
+				}
+			}()
+		}
+		wg.Wait()
+
+		gm.Expect(logs.snapshot()).To(gm.HaveLen(workers + 1))
+		gm.Expect(logs.snapshot()).To(gm.ContainElement(gm.ContainSubstring("node BBFF")))
+	})
+
+	gg.DescribeTable("a pass_through miss warns only for a user-set translator",
+		func(policyFn func() *ClientPolicy, warnings int) {
+			policy := policyFn()
+			stored := new(atomic.Pointer[ClientPolicy])
+			stored.Store(policy)
+			cluster := &Cluster{clientPolicy: stored}
+			cluster.setAddressTranslator(policy)
+			logs := captureWarnLogs()
+
+			parser := peerListParser{buf: []byte("5,3000,[[BB9A,,[203.0.113.1:30001]]]"), cluster: cluster}
+			gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+			gm.Expect(parser.peers[0].hosts[0].Name).To(gm.Equal("203.0.113.1"))
+			gm.Expect(parser.peers[0].hosts[0].Port).To(gm.Equal(30001))
+			gm.Expect(logs.snapshot()).To(gm.HaveLen(warnings))
+			for _, msg := range logs.snapshot() {
+				gm.Expect(msg).To(gm.And(
+					gm.ContainSubstring("port-map"),
+					gm.ContainSubstring("node BB9A"),
+					gm.ContainSubstring("203.0.113.1:30001"),
+					gm.ContainSubstring("in the standard list"),
+					gm.ContainSubstring("Connecting to the advertised address"),
+				))
+			}
+		},
+		gg.Entry("default policy with no AddressTranslator stays silent", func() *ClientPolicy { return NewClientPolicy() }, 0),
+		gg.Entry("IpMap without the advertised address stays silent", func() *ClientPolicy {
+			policy := NewClientPolicy()
+			policy.IpMap = map[string]string{"10.0.0.9": "198.51.100.9"}
+			return policy
+		}, 0),
+		gg.Entry("empty IpMap stays silent", func() *ClientPolicy {
+			policy := NewClientPolicy()
+			policy.IpMap = map[string]string{}
+			return policy
+		}, 0),
+		gg.Entry("AddressTranslator set in code warns once", func() *ClientPolicy {
+			translator, err := NewPortMapAddressTranslator(map[string]string{"10.0.0.9:3000": "lb.example.com:31009"})
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			policy := NewClientPolicy()
+			policy.AddressTranslator = translator
+			return policy
+		}, 1),
+		gg.Entry("YAML translation block warns once", func() *ClientPolicy {
+			return staticPolicyFromYaml(`
+static:
+  client:
+    translation:
+      provider: port-map
+      port_map:
+        10.0.0.9:3000: lb.example.com:31009
+`)
+		}, 1),
+	)
+
+	gg.It("names a peer whose alternate address list is empty", func() {
+		parser := peerListParser{
+			buf:        []byte("7,3000,[[BB9010011AC4202,,[10.88.0.7]],[BB9020011AC4202,,[]]]"),
+			sourceList: SourceListAlternate,
+		}
+
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+		gm.Expect(parser.missingAlternates).To(gm.Equal([]string{"BB9020011AC4202"}))
+	})
+
+	gg.It("names a peer missing from the alternate list entirely", func() {
+		parser := peerListParser{
+			buf:        []byte("7,3000,[[BB9010011AC4202,,[10.88.0.7]]]"),
+			sourceList: SourceListAlternate,
+		}
+		gm.Expect(parser.Parse()).ToNot(gm.HaveOccurred())
+
+		parser.addMissingAlternates("7,3000,[[BB9010011AC4202,,[172.1.1.1]],[BB9030011AC4202,,[172.1.1.2]]]")
+
+		gm.Expect(parser.missingAlternates).To(gm.Equal([]string{"BB9030011AC4202"}))
+	})
+})
+
+func translationCluster(translator AddressTranslator) *Cluster {
+	policy := NewClientPolicy()
+	policy.AddressTranslator = translator
+	stored := new(atomic.Pointer[ClientPolicy])
+	stored.Store(policy)
+	cluster := &Cluster{clientPolicy: stored}
+	cluster.setAddressTranslator(policy)
+	return cluster
+}
+
+func translationClusterAlternate(translator AddressTranslator) *Cluster {
+	cluster := translationCluster(translator)
+	cluster.clientPolicy.Load().UseServicesAlternate = true
+	return cluster
+}
 
 // hostNames extracts the Name of each host for order-sensitive comparison.
 func hostNames(hosts []*Host) []string {
@@ -263,8 +627,12 @@ func TestIpMapWiredIntoPeerDiscovery(t *testing.T) {
 	// The core regression guard: discovery must hand the policy's IpMap to the
 	// parser. (The peer list itself is empty on a single node — that is fine;
 	// what matters is that the map was threaded through.)
-	if got, ok := p.ipMap["10.88.0.7"]; !ok || got != wanted["10.88.0.7"] {
-		t.Fatalf("parsePeers did not wire ClientPolicy.IpMap into the parser: got %v, want %v", p.ipMap, wanted)
+	if p.cluster == nil || p.cluster.addressTranslator == nil {
+		t.Fatal("parsePeers did not wire an address translator into the parser")
+	}
+	translated, found := p.cluster.addressTranslator.Translate(Endpoint{Host: "10.88.0.7", Port: 3000})
+	if !found || translated.Name+":"+strconv.Itoa(translated.Port) != wanted["10.88.0.7"] {
+		t.Fatalf("parsePeers did not wire ClientPolicy.IpMap into the parser: got %v (found %v), want %v", translated, found, wanted)
 	}
 }
 
