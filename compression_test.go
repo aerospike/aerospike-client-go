@@ -15,6 +15,8 @@
 package aerospike_test
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"math/rand"
 	"strings"
 	"sync"
@@ -79,6 +81,56 @@ var _ = gg.Describe("Compression", func() {
 		gm.Expect(err).ToNot(gm.HaveOccurred(), "large compressed read should not PARSE_ERROR")
 		gm.Expect(rec.Bins["bin"]).To(gm.Equal(payload))
 	})
+
+	gg.DescribeTable("reads compressed replies over TLS",
+		func(version uint16) {
+			if tlsConfig != nil || *hosts != "" || *user != "" {
+				gg.Skip("requires a single plain-text seed without security; the test proxy terminates TLS itself")
+			}
+			if !isEnterpriseEdition() {
+				gg.Skip("requires Enterprise Edition compression support")
+			}
+
+			proxy := newTLSTestProxy(version, version, tls.NoClientCert)
+			defer proxy.Close()
+
+			roots := x509.NewCertPool()
+			roots.AddCert(proxy.cert)
+			cp := as.NewClientPolicy()
+			cp.TlsConfig = &tls.Config{RootCAs: roots}
+			tlsClient, err := as.NewClientWithPolicyAndHost(cp, proxy.host())
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			defer tlsClient.Close()
+
+			payloads := []string{strings.Repeat("y", largePayload), strings.Repeat("z", largePayload)}
+			keys := make([]*as.Key, len(payloads))
+			wp := as.NewWritePolicy(0, 0)
+			wp.UseCompression = true
+			for i := range keys {
+				keys[i], err = as.NewKey(*namespace, setName, i)
+				gm.Expect(err).ToNot(gm.HaveOccurred())
+				gm.Expect(tlsClient.Put(wp, keys[i], as.BinMap{"bin": payloads[i]})).ToNot(gm.HaveOccurred())
+			}
+
+			rp := as.NewPolicy()
+			rp.UseCompression = true
+			rec, err := tlsClient.Get(rp, keys[0], "bin")
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(rec.Bins["bin"]).To(gm.Equal(payloads[0]))
+
+			bp := as.NewBatchPolicy()
+			bp.UseCompression = true
+			recs, err := tlsClient.BatchGet(bp, keys, "bin")
+			gm.Expect(err).ToNot(gm.HaveOccurred())
+			gm.Expect(recs).To(gm.HaveLen(len(keys)))
+			for i, rec := range recs {
+				gm.Expect(rec.Bins["bin"]).To(gm.Equal(payloads[i]))
+			}
+			gm.Expect(proxy.negotiated()).To(gm.HaveEach(version))
+		},
+		gg.Entry("TLS 1.2", uint16(tls.VersionTLS12)),
+		gg.Entry("TLS 1.3", uint16(tls.VersionTLS13)),
+	)
 
 	// Compressed and plain commands share the client in one spec, so a connection buffer
 	// leaked into the shared pool is picked up regardless of spec order.
