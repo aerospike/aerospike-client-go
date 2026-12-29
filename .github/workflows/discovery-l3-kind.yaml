@@ -43,7 +43,7 @@ jobs:
           echo "layers=${layers}" >> "${GITHUB_OUTPUT}"
 
       - name: Report skipped layers
-        uses: aerospike/aerospike-client-conformance/.github/actions/report-skipped-layers@64965257a0170345f405c2f3377ea816248d19f6 # main
+        uses: aerospike/aerospike-client-conformance/.github/actions/report-skipped-layers@655220b031ca605004254cf538245705e1dadb27 # main
         with:
           layers: ${{ steps.gate.outputs.layers }}
 
